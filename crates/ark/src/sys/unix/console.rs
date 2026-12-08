@@ -162,7 +162,12 @@ unsafe extern "C-unwind" fn r_choose_file(new: c_int, buf: *mut c_char, len: c_i
         Ok(Some(path)) => path,
         Ok(None) => return 0,
         Err(err) => {
-            log::warn!("Can't show file dialog, prompting in console instead: {err:?}");
+            // The error may quote the request (its default directory) or the
+            // frontend's reply
+            log::warn!(
+                "Can't show file dialog, prompting in console instead: {}",
+                amalthea::log_content::Redacted(&err)
+            );
             return match R_CHOOSE_FILE_DEFAULT {
                 Some(default) => default(new, buf, len),
                 None => 0,

@@ -20,6 +20,7 @@ use amalthea::fixtures::dummy_frontend::ExecuteRequestOptions;
 use amalthea::socket::comm::CommOutgoingTx;
 use amalthea::socket::iopub::IOPubMessage;
 use amalthea::wire::jupyter_message::Message;
+use amalthea::wire::status::ExecutionState;
 use ark::comm_handler::CommHandler;
 use ark::comm_handler::CommHandlerContext;
 use ark::help::r_help::RHelp;
@@ -41,6 +42,7 @@ const COMM_CODE: &str = "comm-marker-0f95";
 const COMM_ERROR: &str = "comm-error-marker-d612";
 const HELP_TOPIC: &str = "help_marker_8c3e";
 const NUL_REPLY: &str = "nul-marker-47a9";
+const DIR: &str = "dir-marker-6f18";
 
 fn install_captures() {
     ark_test::install_log_capture();
@@ -288,4 +290,46 @@ fn test_input_reply_with_nul_is_an_error_without_content() {
     assert_logged(&logs, &[&format!(
         "Received shell request: `execute_request` {execute_id} "
     )]);
+}
+
+/// `file.choose()` from an idle callback has no request to send its
+/// `select_file` request with. The error, which names the working directory
+/// (the dialog's default directory), is returned but not logged.
+#[cfg(unix)]
+#[test]
+fn test_log_holds_no_file_dialog_request() {
+    install_captures();
+    let frontend = DummyArkFrontend::lock();
+    if !frontend.is_installed("later") {
+        return;
+    }
+    let comm_id = frontend.open_ui_comm();
+
+    let parent = tempfile::tempdir().unwrap();
+    let dir = parent.path().join(DIR);
+    std::fs::create_dir(&dir).unwrap();
+    let dir = dir.to_str().unwrap().replace('\\', "/");
+
+    let code =
+        format!("setwd('{dir}')\nlater::later(function() try(file.choose(), silent = TRUE), 0)");
+    frontend.send_execute_request(&code, ExecuteRequestOptions::default());
+    frontend.recv_iopub_busy();
+    frontend.recv_iopub_execute_input();
+    // UI comm events (`working_directory`, `prompt_state`) until Idle
+    loop {
+        match frontend.recv_iopub() {
+            Message::CommMsg(msg) => assert_eq!(msg.content.comm_id, comm_id),
+            Message::Status(msg) => {
+                assert_eq!(msg.content.execution_state, ExecutionState::Idle);
+                break;
+            },
+            other => panic!("Unexpected message {other:?}"),
+        }
+    }
+    frontend.recv_shell_execute_reply();
+
+    ark_test::wait_for_captured_log("Can't show file dialog", std::time::Duration::from_secs(10));
+
+    let logs = ark_test::captured_logs();
+    assert_no_leaks(&logs, &[DIR]);
 }
