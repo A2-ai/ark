@@ -2364,6 +2364,9 @@ impl Console {
         // before all of the IOPub messages have been processed by the frontend.
         std::thread::sleep(std::time::Duration::from_millis(100));
 
+        #[cfg(feature = "testing")]
+        crate::pause_points::pause(crate::pause_points::PausePoint::InputRequest);
+
         // The frontend may have interrupted the execution in the meantime.
         // `read_console()` would end the wait on that interrupt right away,
         // so the request would be sent for an execution that is over.

@@ -107,14 +107,18 @@ impl Shell {
         (reply_rx, reply_tx, cancel_tx)
     }
 
-    // Simulates a UI comm request for a password, carried on StdIn
-    fn prompt_for_password(&self, originator: Originator) -> Receiver<StdInRpcReply> {
+    // Simulates a UI comm request for a password, carried on StdIn. Also
+    // returns the request's cancel sender, which the caller drops when it
+    // stops waiting.
+    fn prompt_for_password(&self, originator: Originator) -> (Receiver<StdInRpcReply>, Sender<()>) {
         let (reply_tx, reply_rx) = bounded(1);
+        let (cancel_tx, cancel_rx) = bounded(0);
         if let Err(err) = self
             .stdin_request_tx
             .send(StdInRequest::Comm(UiCommFrontendRequest {
                 originator,
                 reply_tx,
+                cancel_rx,
                 request: UiFrontendRequest::AskForPassword(AskForPasswordParams {
                     prompt: String::from("Password: "),
                 }),
@@ -122,7 +126,7 @@ impl Shell {
         {
             warn!("Could not prompt for password: {}", err);
         }
-        reply_rx
+        (reply_rx, cancel_tx)
     }
 
     fn echo(&self, text: String) {
@@ -213,7 +217,7 @@ impl Shell {
         //
         // Create an artificial UI comm request for a password
         if req.code == "password" {
-            let reply_rx = self.prompt_for_password(originator);
+            let (reply_rx, cancel_tx) = self.prompt_for_password(originator);
 
             // Block for the reply. On interrupt, StdIn sends `Interrupt`.
             let text = match reply_rx.recv().unwrap() {
@@ -221,6 +225,7 @@ impl Shell {
                 StdInRpcReply::Reply(JsonRpcReply::Error(reply)) => reply.error.message,
                 StdInRpcReply::Interrupt => String::from("<interrupted>"),
             };
+            drop(cancel_tx);
 
             // Echo the reply
             self.echo(text);

@@ -271,6 +271,55 @@ fn test_stdin_input_request_given_up_after_it_is_sent() {
     assert_eq!(recv_value(&reply_b_rx), "for B");
 }
 
+/// As `test_stdin_input_request_given_up_before_it_is_sent()`, for a UI comm
+/// request
+#[test]
+fn test_stdin_comm_request_given_up_before_it_is_sent() {
+    let stdin = StdinHarness::start();
+
+    // The interrupt comes while StdIn waits for a request
+    stdin.interrupt();
+
+    stdin.send_abandoned_comm_request("A: ");
+
+    let (reply_b_rx, _cancel_b_tx) = stdin.send_comm_request("B: ");
+    let request_b = stdin.recv_comm_request("B: ");
+    stdin.request_sent(&request_b);
+    stdin.receive(stdin.comm_reply(&request_b, "for B"));
+
+    assert_matches!(
+        reply_b_rx.recv_timeout(TIMEOUT).unwrap(),
+        StdInRpcReply::Reply(JsonRpcReply::Result(result)) => {
+            assert_eq!(result.result, json!("for B"));
+        }
+    );
+}
+
+/// As `test_stdin_input_request_given_up_after_it_is_sent()`, for a UI comm
+/// request: the requester stops waiting without an interrupt reaching StdIn
+#[test]
+fn test_stdin_comm_request_given_up_after_it_is_sent() {
+    let stdin = StdinHarness::start();
+
+    let (reply_a_rx, cancel_a_tx) = stdin.send_comm_request("A: ");
+    let request_a = stdin.recv_comm_request("A: ");
+    stdin.request_sent(&request_a);
+    drop(cancel_a_tx);
+    drop(reply_a_rx);
+
+    let (reply_b_rx, _cancel_b_tx) = stdin.send_comm_request("B: ");
+    let request_b = stdin.recv_comm_request("B: ");
+    stdin.request_sent(&request_b);
+    stdin.receive(stdin.comm_reply(&request_b, "for B"));
+
+    assert_matches!(
+        reply_b_rx.recv_timeout(TIMEOUT).unwrap(),
+        StdInRpcReply::Reply(JsonRpcReply::Result(result)) => {
+            assert_eq!(result.result, json!("for B"));
+        }
+    );
+}
+
 /// A disconnected interrupt channel stops StdIn even before the socket
 /// thread has sent the request
 #[test]
@@ -392,24 +441,70 @@ impl StdinHarness {
     }
 
     /// Hands a UI comm request to StdIn and returns the header of the
-    /// request it sends and the request's reply channel
+    /// request it sends and the request's reply channel. The requester waits
+    /// for the reply as long as StdIn runs.
     fn request_comm(&self) -> (JupyterHeader, Receiver<StdInRpcReply>) {
+        let (reply_rx, cancel_tx) = self.send_comm_request("Password: ");
+        self.waiting.borrow_mut().push(cancel_tx);
+        (self.recv_comm_request("Password: "), reply_rx)
+    }
+
+    /// Hands a UI comm request to StdIn. Returns the request's reply channel
+    /// and the requester's end of its cancel channel: dropping it means the
+    /// requester has stopped waiting.
+    fn send_comm_request(&self, prompt: &str) -> (Receiver<StdInRpcReply>, Sender<()>) {
         let (reply_tx, reply_rx) = bounded(1);
+        let (cancel_tx, cancel_rx) = bounded(0);
         self.request_tx
             .send(StdInRequest::Comm(UiCommFrontendRequest {
                 originator: self.originator(),
                 reply_tx,
+                cancel_rx,
                 request: UiFrontendRequest::AskForPassword(AskForPasswordParams {
-                    prompt: String::from("Password: "),
+                    prompt: String::from(prompt),
                 }),
             }))
             .unwrap();
+        (reply_rx, cancel_tx)
+    }
 
+    /// Hands StdIn a UI comm request whose requester has already stopped
+    /// waiting
+    fn send_abandoned_comm_request(&self, prompt: &str) {
+        let (reply_tx, _) = bounded(1);
+        let (_, cancel_rx) = bounded(0);
+        self.request_tx
+            .send(StdInRequest::Comm(UiCommFrontendRequest {
+                originator: self.originator(),
+                reply_tx,
+                cancel_rx,
+                request: UiFrontendRequest::AskForPassword(AskForPasswordParams {
+                    prompt: String::from(prompt),
+                }),
+            }))
+            .unwrap();
+    }
+
+    /// Receives the comm request StdIn sends, asserts its prompt, and
+    /// returns its header
+    #[track_caller]
+    fn recv_comm_request(&self, prompt: &str) -> JupyterHeader {
         let outbound = self.outbound_rx.recv_timeout(TIMEOUT).unwrap();
         let OutboundMessage::StdIn(Message::CommRequest(request)) = outbound else {
             panic!("Expected a comm request");
         };
-        (request.header, reply_rx)
+        assert_matches!(&request.content, UiFrontendRequest::AskForPassword(params) => {
+            assert_eq!(params.prompt, prompt);
+        });
+        request.header
+    }
+
+    fn comm_reply(&self, parent: &JupyterHeader, value: &str) -> Message {
+        Message::CommReply(JupyterMessage::create(
+            rpc_result(value),
+            Some(parent.clone()),
+            &self.session,
+        ))
     }
 
     fn interrupt(&self) {

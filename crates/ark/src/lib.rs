@@ -33,6 +33,8 @@ pub mod modules;
 pub mod modules_utils;
 pub mod object_explorer;
 pub mod panic;
+#[cfg(feature = "testing")]
+pub mod pause_points;
 pub mod plots;
 pub mod r_task;
 pub mod repos;

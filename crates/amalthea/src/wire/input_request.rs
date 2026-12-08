@@ -63,6 +63,10 @@ pub struct UiCommFrontendRequest {
     /// The reply channel for the request
     pub reply_tx: Sender<StdInRpcReply>,
 
+    /// Disconnected when the requester stops waiting for the reply, as
+    /// `ShellInputRequest::cancel_rx`
+    pub cancel_rx: Receiver<()>,
+
     /// The actual comm request
     pub request: UiFrontendRequest,
 }

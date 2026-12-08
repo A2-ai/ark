@@ -11,6 +11,7 @@ use std::rc::Rc;
 
 use amalthea::log_content::json_rpc_method;
 use amalthea::log_content::Content;
+use crossbeam::channel::RecvTimeoutError;
 
 use super::*;
 use crate::data_explorer::r_data_explorer::DataExplorerMode;
@@ -325,16 +326,46 @@ impl UiCommRef<'_> {
             ));
         };
 
-        // Forward request directly to the stdin channel
+        #[cfg(feature = "testing")]
+        crate::pause_points::pause(crate::pause_points::PausePoint::FrontendRequest);
+
+        // An interrupt that came before the request was handed to StdIn may
+        // already have reached StdIn, which then can't end this request.
+        // The call is interrupted without asking the frontend.
+        if interrupts_pending() {
+            return Ok(FrontendCallOutcome::Interrupted);
+        }
+
+        // Forward request directly to the stdin channel. StdIn sends the
+        // request, and waits for its reply, only while `cancel_tx` is alive.
+        let (cancel_tx, cancel_rx) = bounded(0);
         let comm_msg = StdInRequest::Comm(UiCommFrontendRequest {
             originator: originator.clone(),
             reply_tx,
+            cancel_rx,
             request: request.clone(),
         });
         self.stdin_request_tx.send(comm_msg)?;
 
-        // Block for reply
-        let reply = reply_rx.recv()?;
+        // Block for the reply. StdIn replies `Interrupt` to an interrupt it
+        // sees while it waits, but it may have seen the interrupt before it
+        // had the request, so also check for a pending interrupt now and
+        // then. Giving up drops `cancel_tx`, which ends StdIn's wait.
+        let reply = loop {
+            match reply_rx.recv_timeout(FRONTEND_REPLY_POLL) {
+                Ok(reply) => break reply,
+                Err(RecvTimeoutError::Timeout) => {
+                    if interrupts_pending() {
+                        log::trace!("Frontend method `{method}` interrupted");
+                        drop(cancel_tx);
+                        return Ok(FrontendCallOutcome::Interrupted);
+                    }
+                },
+                Err(RecvTimeoutError::Disconnected) => {
+                    return Err(anyhow!("StdIn stopped while waiting for `{method}`"));
+                },
+            }
+        };
 
         // Log the kind of reply only, never its content
         let reply_kind = match &reply {
@@ -373,6 +404,10 @@ impl UiCommRef<'_> {
         }
     }
 }
+
+/// How often a frontend method call checks for an interrupt while it waits
+/// for the reply
+const FRONTEND_REPLY_POLL: std::time::Duration = std::time::Duration::from_millis(50);
 
 /// The method of a frontend request, e.g. `ask_for_password`, without its
 /// params (which may hold a prompt or a default value).
