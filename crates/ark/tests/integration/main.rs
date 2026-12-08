@@ -1,4 +1,5 @@
 mod burst;
+mod cli;
 mod connections;
 mod dap;
 mod dap_breakpoints;

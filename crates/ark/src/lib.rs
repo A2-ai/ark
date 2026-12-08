@@ -62,3 +62,26 @@ pub(crate) use r_task::r_task;
 
 pub const BUILD_VERSION: &str = env!("BUILD_VERSION");
 pub const BUILD_GIT_HASH: &str = env!("BUILD_GIT_HASH");
+
+/// Behaviours of this build that a frontend may want to rely on, one name per
+/// behaviour. Listed in `supported_features` of `kernel_info_reply` and printed,
+/// one per line, by `ark --supported-features`. See `doc/configuration.md`.
+///
+/// - `stdin_reply_matching`: StdIn takes an `input_reply` (or a reply to a UI
+///   frontend request) only when its parent header names the request now
+///   waiting. Stale and duplicate replies are dropped.
+/// - `ui_event_parents`: events Ark sends on the UI comm while it runs an
+///   `execute_request` carry that request's header as their parent header.
+///   Events sent outside any execution have no parent.
+/// - `content_free_logs`: log lines about Jupyter messages carry types, ids and
+///   sizes, never message content or the signing key (unless
+///   `ARK_UNSAFE_LOG_CONTENT` is set).
+/// - `early_interrupt_cancel`: an interrupt cancels the execution's input
+///   request even when it arrives before that request is sent. No input request
+///   is sent, or waited on, for an execution that has ended.
+pub const SUPPORTED_FEATURES: &[&str] = &[
+    "stdin_reply_matching",
+    "ui_event_parents",
+    "content_free_logs",
+    "early_interrupt_cancel",
+];

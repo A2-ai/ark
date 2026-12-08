@@ -4,6 +4,16 @@ use amalthea::wire::kernel_info_request::KernelInfoRequest;
 use ark_test::DummyArkFrontend;
 use stdext::assert_match;
 
+/// The names a frontend checks for. They are public: renaming one is a breaking
+/// change for frontends, so they are spelled out here rather than taken from
+/// `ark::SUPPORTED_FEATURES`.
+pub(crate) const EXPECTED_FEATURES: &[&str] = &[
+    "stdin_reply_matching",
+    "ui_event_parents",
+    "content_free_logs",
+    "early_interrupt_cancel",
+];
+
 #[test]
 fn test_kernel_info() {
     let frontend = DummyArkFrontend::lock();
@@ -15,6 +25,16 @@ fn test_kernel_info() {
         assert_eq!(reply.content.language_info.pygments_lexer, None);
         assert_eq!(reply.content.language_info.codemirror_mode, None);
         assert_eq!(reply.content.language_info.nbconvert_exporter, None);
+
+        // Kernel-wide features, then Ark's behaviours, by their public names
+        let features = &reply.content.supported_features;
+        for feature in ["iopub_welcome", "debugger"].iter().chain(EXPECTED_FEATURES) {
+            assert!(
+                features.iter().any(|f| f == feature),
+                "`{feature}` missing from supported_features: {features:?}"
+            );
+        }
+        assert_eq!(ark::SUPPORTED_FEATURES, EXPECTED_FEATURES);
     });
 
     frontend.recv_iopub_busy();

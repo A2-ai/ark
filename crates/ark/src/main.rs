@@ -50,6 +50,9 @@ Available options:
 --default-ppm-repo           Set the default repositories to a custom Posit Package Manager URL.
 --default-cran-repo          Set the default CRAN repository to a custom URL.
 --version                    Print the version of Ark
+--supported-features         Print the behaviours this build supports, one name per
+                             line (the names Ark adds to `supported_features` in its
+                             `kernel_info_reply`)
 --log FILE                   Log to the given file (if not specified, stdout/stderr
                              will be used)
 --install                    Install the kernel spec for Ark"#
@@ -144,6 +147,12 @@ fn main() -> anyhow::Result<()> {
             },
             "--version" => {
                 println!("Ark {}", ark::BUILD_VERSION);
+                return Ok(());
+            },
+            "--supported-features" => {
+                for feature in ark::SUPPORTED_FEATURES {
+                    println!("{feature}");
+                }
                 return Ok(());
             },
             "--install" => {
