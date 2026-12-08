@@ -223,10 +223,14 @@ enum WaitFor {
 struct InputReplyChannel {
     reply_rx: Receiver<amalthea::Result<InputReply>>,
 
-    /// Kept so that the channel stays connected when StdIn gives up on the
-    /// request after an interrupt. `read_console()` detects the interrupt
-    /// independently.
+    /// Kept so that the channel stays connected whenever StdIn drops its
+    /// sender, e.g. when it shuts down. `read_console()` detects an
+    /// interrupt independently.
     _reply_tx: Sender<amalthea::Result<InputReply>>,
+
+    /// Dropped with the channel when `read_console()` stops waiting for the
+    /// reply, which tells StdIn to stop waiting too
+    _cancel_tx: Sender<()>,
 }
 
 /// Represents the currently active execution request from the frontend. It
@@ -1722,8 +1726,11 @@ impl Console {
 
         // Send request to frontend. We'll wait for an `input_reply`
         // from the frontend in the event loop in `read_console()`.
-        // The active request remains active.
-        let channel = self.request_input(originator, String::from(&info.input_prompt));
+        // The active request remains active. An interrupt that came while
+        // the request was prepared ends the execution instead.
+        let Some(channel) = self.request_input(originator, String::from(&info.input_prompt)) else {
+            return ConsoleResult::Interrupt;
+        };
 
         // Run the event loop, waiting for stdin replies but not execute requests
         self.run_event_loop(info, buf, buflen, WaitFor::InputReply(channel))
@@ -2338,8 +2345,10 @@ impl Console {
     }
 
     /// Request input from frontend in case code like `readline()` is
-    /// waiting for input. Returns the channel the reply comes in on.
-    fn request_input(&self, originator: Originator, prompt: String) -> InputReplyChannel {
+    /// waiting for input. Returns the channel the reply comes in on, or
+    /// `None` if an interrupt came while the request was prepared. The
+    /// request is then not sent: its execution is over.
+    fn request_input(&self, originator: Originator, prompt: String) -> Option<InputReplyChannel> {
         // TODO: We really should not have to wait on IOPub to be cleared, but
         // if an IOPub `'stream'` message arrives on the frontend while an input
         // request is being handled, it currently breaks the Console. We should
@@ -2355,8 +2364,19 @@ impl Console {
         // before all of the IOPub messages have been processed by the frontend.
         std::thread::sleep(std::time::Duration::from_millis(100));
 
+        #[cfg(feature = "testing")]
+        crate::pause_points::pause(crate::pause_points::PausePoint::InputRequest);
+
+        // The frontend may have interrupted the execution in the meantime.
+        // `read_console()` would end the wait on that interrupt right away,
+        // so the request would be sent for an execution that is over.
+        if interrupts_pending() {
+            return None;
+        }
+
         // Each input request gets its own reply channel
         let (reply_tx, reply_rx) = bounded(1);
+        let (cancel_tx, cancel_rx) = bounded(0);
 
         unwrap!(
             self.stdin_request_tx
@@ -2367,14 +2387,16 @@ impl Console {
                     password: false,
                 },
                 reply_tx: reply_tx.clone(),
+                cancel_rx,
             })),
             Err(err) => panic!("Could not send input request: {}", err)
         );
 
-        InputReplyChannel {
+        Some(InputReplyChannel {
             reply_rx,
             _reply_tx: reply_tx,
-        }
+            _cancel_tx: cancel_tx,
+        })
     }
 
     /// Check if we need to auto-step through injected code.

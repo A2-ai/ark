@@ -7,6 +7,7 @@
 
 use crossbeam::channel::Receiver;
 use crossbeam::channel::Sender;
+use crossbeam::channel::TryRecvError;
 use crossbeam::select;
 
 use crate::comm::base_comm::JsonRpcError;
@@ -83,14 +84,15 @@ impl Stdin {
     /// 1. Wait for a request from the backend (an `input_request` or a UI comm
     ///    request for the frontend). Each request carries its own reply
     ///    channel.
-    /// 2. Send the request to the frontend.
-    /// 3. Wait for the reply to the request, or for an interrupt. Messages
-    ///    received before the request was sent (those that come before its
-    ///    `StdInInbound::RequestSent`) answer earlier requests, for instance
-    ///    one that an interrupt ended, and are dropped. After it, a reply is
-    ///    accepted only if it has the kind of the request and its parent
-    ///    header names the request. Other replies are dropped and the wait
-    ///    goes on.
+    /// 2. Send the request to the frontend. A request whose requester has
+    ///    stopped waiting (see `ShellInputRequest::cancel_rx`) is not sent.
+    /// 3. Wait for the reply to the request. The wait ends when the requester
+    ///    stops waiting, or on an interrupt for a comm request. Messages received before the request was sent (those that
+    ///    come before its `StdInInbound::RequestSent`) answer earlier
+    ///    requests, for instance one that an interrupt ended, and are
+    ///    dropped. After it, a reply is accepted only if it has the kind of
+    ///    the request and its parent header names the request. Other replies
+    ///    are dropped and the wait goes on.
     pub fn listen(&self, stdin_request_rx: Receiver<StdInRequest>, interrupt_rx: Receiver<bool>) {
         loop {
             // Listen for input requests from the backend. We ignore
@@ -130,7 +132,7 @@ impl Stdin {
                 };
             }
 
-            let (request, request_id, reply_tx) = match req {
+            let (request, request_id, reply_tx, cancel_rx) = match req {
                 StdInRequest::Input(req) => {
                     let request = JupyterMessage::create_with_identity(
                         req.originator,
@@ -142,6 +144,7 @@ impl Stdin {
                         Message::InputRequest(request),
                         request_id,
                         StdInReplySender::Input(req.reply_tx),
+                        req.cancel_rx,
                     )
                 },
                 StdInRequest::Comm(comm_req) => {
@@ -156,9 +159,19 @@ impl Stdin {
                         Message::CommRequest(request),
                         request_id,
                         StdInReplySender::Comm(comm_req.reply_tx),
+                        comm_req.cancel_rx,
                     )
                 },
             };
+
+            // The requester may have stopped waiting, for instance because an
+            // interrupt ended its execution while the request was on its way.
+            // That interrupt can come before StdIn has the request, so StdIn
+            // can't tell from it.
+            if let Err(TryRecvError::Disconnected) = cancel_rx.try_recv() {
+                log::trace!("Not sending a StdIn request: its requester stopped waiting");
+                continue;
+            }
 
             // Deliver the message to the frontend
             if let Err(err) = self.outbound_tx.send(OutboundMessage::StdIn(request)) {
@@ -166,7 +179,7 @@ impl Stdin {
             }
             log::trace!("Sent input request to frontend, waiting for input reply...");
 
-            if !self.forward_reply(&request_id, reply_tx, &interrupt_rx) {
+            if !self.forward_reply(&request_id, reply_tx, &cancel_rx, &interrupt_rx) {
                 return;
             }
         }
@@ -180,6 +193,7 @@ impl Stdin {
         &self,
         request_id: &str,
         reply_tx: StdInReplySender,
+        cancel_rx: &Receiver<()>,
         interrupt_rx: &Receiver<bool>,
     ) -> bool {
         // Whether the socket thread has sent the request. Until then,
@@ -196,12 +210,19 @@ impl Stdin {
                         return false;
                     }
                 },
-                // Cancel current iteration if an interrupt is
-                // signaled. We're no longer waiting for an `input_reply`
-                // but for an `input_request`. A reply to the interrupted
-                // request that arrives later is dropped by its parent
-                // header, or because it comes before the next request's
-                // `RequestSent`.
+                // The requester stopped waiting, for instance on an
+                // interrupt. Its execution is over: stop waiting too. A reply to the request that arrives later is
+                // dropped by its parent header, or because it comes before
+                // the next request's `RequestSent`.
+                recv(cancel_rx) -> _ => {
+                    log::trace!("The requester stopped waiting for the StdIn reply");
+                    return true;
+                },
+                // An interrupt ends the wait for a comm request: StdIn
+                // replies `Interrupt` so that a requester that waits on the
+                // reply alone wakes up. The requester of an input request
+                // detects the interrupt independently and stops waiting (see
+                // above).
                 recv(interrupt_rx) -> msg => {
                     if let Err(err) = msg {
                         log::trace!("StdIn shutting down: interrupt channel disconnected: {err:?}");
@@ -209,17 +230,13 @@ impl Stdin {
                     }
                     log::trace!("Received interrupt signal in StdIn");
 
-                    match reply_tx {
-                        StdInReplySender::Input(_tx) => {
-                            // Nothing to do since `read_console()` will detect
-                            // the interrupt independently. Fall through.
-                        },
+                    match &reply_tx {
+                        StdInReplySender::Input(_) => continue,
                         StdInReplySender::Comm(tx) => {
-                            send_reply(&tx, StdInRpcReply::Interrupt);
+                            send_reply(tx, StdInRpcReply::Interrupt);
+                            return true;
                         },
                     }
-
-                    return true;
                 }
             };
 
