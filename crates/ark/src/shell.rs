@@ -148,6 +148,7 @@ impl ShellHandler for Shell {
         if matches!(kernel_info.session_mode, SessionMode::Notebook) {
             supported_features.push(String::from("proactive breakpoints"));
         }
+        supported_features.extend(crate::SUPPORTED_FEATURES.iter().map(|f| String::from(*f)));
 
         Ok(KernelInfoReply {
             status: Status::Ok,

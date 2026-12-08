@@ -16,6 +16,25 @@ Console and notebook modes differ in how some output is reported to the frontend
 
 - Autoprint of intermediate expressions. When a single request contains several top-level expressions (e.g. `a` and `b` in `a; b; c`), console mode streams each intermediate result to the frontend, matching R behaviour. Notebook mode emits only the last expression's result, matching how a notebook cell is typically evaluated by Jupyter kernels.
 
+## `--supported-features`
+
+Prints the behaviours this build supports, one name per line, and exits without starting a kernel or R. A frontend can run it before launching Ark to learn what it can rely on. The same names are listed in `supported_features` of Ark's `kernel_info_reply`, next to the protocol's own features (`iopub_welcome`, `debugger`), so a frontend connected to a running Ark can check them there.
+
+```
+$ ark --supported-features
+stdin_reply_matching
+ui_event_parents
+content_free_logs
+early_interrupt_cancel
+```
+
+A build without this flag exits with an error (`Argument '--supported-features' unknown.`) and supports none of these behaviours. `ark --version` is unchanged; `implementation_version` in `kernel_info_reply` stays the crate's `X.Y.Z` version.
+
+- `stdin_reply_matching`: Ark takes an `input_reply`, or the reply to a UI comm request carried on StdIn, only when its parent header's `msg_id` is that of the request now waiting. Replies for another request, duplicates and replies to an interrupted request are dropped. A reply with no parent header is still taken by the waiting request.
+- `ui_event_parents`: events Ark sends on the UI comm on its own initiative (`show_url`, `open_editor`, ...) while it evaluates code for an `execute_request` carry that request's header as their parent header. Events sent outside any execution have no parent. A task callback or finalizer that runs during an execution is not told apart from the request's own code.
+- `content_free_logs`: log lines about Jupyter messages carry message types, ids and sizes, never message content or the connection file's signing key, unless `ARK_UNSAFE_LOG_CONTENT` is set (see [Logging](#logging)).
+- `early_interrupt_cancel`: an interrupt cancels its execution's input request (`readline()`, `menu()`, a UI comm request) even when it arrives before the request is sent. No input request is sent, or waited on, for an execution that has ended.
+
 # Logging
 
 ## What the log holds
