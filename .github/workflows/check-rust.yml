@@ -4,6 +4,7 @@ on:
   push:
     branches:
       - main
+      - patches
   pull_request:
 
 jobs:
