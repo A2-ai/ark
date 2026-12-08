@@ -1957,10 +1957,9 @@ fn s7_properties(x: SEXP) -> Vec<(String, RObject)> {
 
 /// Returns all properties of an S7 object, in declaration order.
 ///
-/// Property values are stored as attributes, so they are read directly. A
-/// property set to `NULL` has no attribute and is returned as `NULL`. Dynamic
-/// properties (those with a getter) have no value, because computing it would
-/// run user code.
+/// Static property values are read with `S7::prop()`, which only reads the
+/// stored value of a property without a getter. Dynamic properties (those
+/// with a getter) have no value, because computing it would run user code.
 fn s7_property_entries(x: SEXP) -> Vec<(String, Option<RObject>)> {
     let Some(specs) = s7_property_specs(x) else {
         return vec![];
@@ -2016,22 +2015,59 @@ fn s7_property_names(x: SEXP) -> Vec<String> {
 }
 
 /// The property specifications are a named list stored in the `properties`
-/// attribute of the class object, which is itself stored in the `S7_class`
-/// attribute of the instance.
+/// attribute of the class object.
 fn s7_property_specs(x: SEXP) -> Option<RObject> {
-    let class = RObject::view(x).get_attribute("S7_class")?;
+    let class = s7_class(x)?;
     let specs = class.get_attribute("properties")?;
     (r_typeof(specs.sexp) == VECSXP).then_some(specs)
 }
+
+/// Returns the class object of an S7 object, as `S7::S7_class()` does.
+///
+/// Where the instance keeps its class is internal to S7: before S7 1.0 it is
+/// the `S7_class` attribute, from S7 1.0 on the `_S7_class` attribute, which
+/// may hold a reference that S7 resolves to the class. `S7_class()` reads
+/// both, and only reads attributes, so it runs no user code.
+fn s7_class(x: SEXP) -> Option<RObject> {
+    let class = RFunction::new("S7", "S7_class").add(x).call().log_err()?;
+    r_inherits(class.sexp, "S7_class").then_some(class)
+}
+
+/// Attributes S7 uses to link an instance to its class: `S7_class` before
+/// S7 1.0, `_S7_class` and `_S7_version` from S7 1.0 on. They are not
+/// properties and are not part of the data.
+const S7_INTERNAL_ATTRIBUTES: [&str; 3] = ["S7_class", "_S7_class", "_S7_version"];
 
 fn s7_property_is_dynamic(spec: &RObject) -> bool {
     list_get_by_name(spec, "getter").is_some_and(|getter| !r_is_null(getter.sexp))
 }
 
+/// Reads the value of a static property with `S7::prop()`. How S7 stores a
+/// value is internal to S7 and changed in S7 1.0 (see
+/// `s7_property_storage_name()`), so we don't read the attribute ourselves.
+/// Must not be called for dynamic properties, whose getter `prop()` would run.
 fn s7_property_value(x: SEXP, name: &str) -> RObject {
-    RObject::view(x)
-        .get_attribute(name)
+    RFunction::new("S7", "prop")
+        .add(x)
+        .add(name)
+        .call()
+        .log_err()
         .unwrap_or_else(|| RObject::from(r_null()))
+}
+
+/// The attribute in which S7 stores a property. From S7 1.0 on, a property
+/// whose name is that of a base R attribute is stored under that name with a
+/// `_` prefix. Earlier versions of S7 don't allow these property names.
+///
+/// S7 has no public function for this, and `S7::S7_data()` can't be used
+/// instead (see `s7_data()`), so this follows S7's own renaming rule.
+fn s7_property_storage_name(name: &str) -> String {
+    match name {
+        "names" | "dim" | "dimnames" | "class" | "tsp" | "comment" | "row.names" => {
+            format!("_{name}")
+        },
+        _ => String::from(name),
+    }
 }
 
 fn list_get_by_name(list: &RObject, name: &str) -> Option<RObject> {
@@ -2071,14 +2107,15 @@ fn s7_has_vector_data(x: SEXP) -> bool {
 /// Returns the data of an S7 object without its properties and S7 classes.
 /// Other attributes, such as `names` and `dim`, are kept.
 ///
-/// Unlike `S7::S7_data()`, the class of an S3 parent such as `class_factor`
-/// or `class_Date` is kept, so the data is formatted as a factor or a date
-/// instead of as raw codes or numbers.
+/// The class of an S3 parent such as `class_factor` or `class_Date` is kept,
+/// so the data is formatted as a factor or a date instead of as raw codes or
+/// numbers. `S7::S7_data()` only does so from S7 1.0 on.
 ///
 /// `unclass()` returns a new object, so we can remove attributes from it
 /// without affecting `x`. For large vectors that new object is an ALTREP
 /// wrapper that shares the data of `x`, so we don't copy the data or
-/// materialize ALTREP vectors.
+/// materialize ALTREP vectors. `S7::S7_data()` removes attributes from a
+/// copy of `x`.
 fn s7_data(x: SEXP) -> Option<RObject> {
     if !s7_has_vector_data(x) {
         return None;
@@ -2086,9 +2123,11 @@ fn s7_data(x: SEXP) -> Option<RObject> {
 
     let data = RFunction::new("base", "unclass").add(x).call().log_err()?;
     for name in s7_property_names(x) {
-        data.set_attribute(&name, r_null());
+        data.set_attribute(&s7_property_storage_name(&name), r_null());
     }
-    data.set_attribute("S7_class", r_null());
+    for name in S7_INTERNAL_ATTRIBUTES {
+        data.set_attribute(name, r_null());
+    }
 
     if let Some(class) = s7_s3_parent_class(x) {
         data.set_attribute("class", class.sexp);
@@ -2101,11 +2140,11 @@ fn s7_data(x: SEXP) -> Option<RObject> {
 /// such as `"factor"` or `c("POSIXct", "POSIXt")`. Returns `None` if the
 /// object extends a base type or no parent at all.
 ///
-/// The parent chain starts at the `S7_class` attribute of the object and
-/// follows the `parent` attribute of each S7 class. An S3 parent is an
-/// `S7_S3_class`, a list with the class vector in its `class` element.
+/// The parent chain starts at the class of the object and follows the
+/// `parent` attribute of each S7 class. An S3 parent is an `S7_S3_class`, a
+/// list with the class vector in its `class` element.
 fn s7_s3_parent_class(x: SEXP) -> Option<RObject> {
-    let mut class = RObject::view(x).get_attribute("S7_class")?;
+    let mut class = s7_class(x)?;
     while r_inherits(class.sexp, "S7_class") {
         class = class.get_attribute("parent")?;
     }
@@ -2819,6 +2858,97 @@ mod tests {
                 })
                 .collect();
             assert_eq!(n_children, vec![4, 2, 3]);
+        })
+    }
+
+    #[test]
+    fn test_s7_data_has_no_s7_attributes() {
+        r_task(|| {
+            if !package_is_installed("S7") {
+                return;
+            }
+
+            let env = harp::parse_eval_global("new.env()").unwrap();
+
+            harp::parse_eval0(
+                r#"
+                Tagged <- S7::new_class("Tagged", parent = S7::class_list, properties = list(
+                    tag = S7::class_character
+                ))
+                x <- Tagged(list(a = 1, b = 2), tag = "abc")
+            "#,
+                env.clone(),
+            )
+            .unwrap();
+
+            // The data keeps its own attributes only, not the properties or
+            // the attributes S7 uses to find the class of the object
+            let x = harp::parse_eval0("x", env.clone()).unwrap();
+            let data = s7_data(x.sexp).unwrap();
+            let attributes = RFunction::new("base", "attributes")
+                .add(data)
+                .call()
+                .unwrap();
+            let names: Vec<String> = RFunction::new("base", "names")
+                .add(attributes)
+                .call()
+                .unwrap()
+                .try_into()
+                .unwrap();
+            assert_eq!(names, vec!["names"]);
+        })
+    }
+
+    #[test]
+    fn test_s7_properties_named_like_base_attributes() {
+        r_task(|| {
+            if !package_is_installed("S7") {
+                return;
+            }
+
+            // Before S7 1.0, properties can't have these names
+            let is_s7_1: bool = harp::parse_eval_global("utils::packageVersion('S7') >= '1.0.0'")
+                .unwrap()
+                .try_into()
+                .unwrap();
+            if !is_s7_1 {
+                return;
+            }
+
+            let env = harp::parse_eval_global("new.env()").unwrap();
+
+            harp::parse_eval0(
+                r#"
+                Named <- S7::new_class("Named", parent = S7::class_list, properties = list(
+                    names = S7::class_character,
+                    comment = S7::class_character
+                ))
+                x <- Named(list(a = 1, b = 2), names = "N", comment = "C")
+            "#,
+                env.clone(),
+            )
+            .unwrap();
+
+            // The `names` property is not the names of the data, and the
+            // data keeps its names
+            let path = vec![String::from("x")];
+            let fields = PositronVariable::inspect(env.clone(), &path).unwrap();
+            let names: Vec<&str> = fields
+                .iter()
+                .map(|field| field.display_name.as_str())
+                .collect();
+            assert_eq!(names, vec![".data", "names", "comment"]);
+            assert_eq!(fields[0].display_value, "[a = 1, b = 2]");
+            assert_eq!(fields[1].display_value, r#""N""#);
+            assert_eq!(fields[2].display_value, r#""C""#);
+
+            let path = vec![String::from("x"), fields[0].access_key.clone()];
+            let fields = PositronVariable::inspect(env.clone(), &path).unwrap();
+            let names: Vec<&str> = fields
+                .iter()
+                .map(|field| field.display_name.as_str())
+                .collect();
+            assert_eq!(names, vec!["a", "b"]);
         })
     }
 
