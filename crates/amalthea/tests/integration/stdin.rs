@@ -5,6 +5,7 @@
  *
  */
 
+use std::cell::RefCell;
 use std::time::Duration;
 
 use amalthea::comm::base_comm::JsonRpcReply;
@@ -228,6 +229,48 @@ fn test_stdin_interrupt_before_request_was_sent() {
     assert_no_reply(&reply_b_rx);
 }
 
+/// The requester stopped waiting for an input request before StdIn got to
+/// it, for instance because an interrupt ended its execution while the
+/// request was on its way. StdIn may have seen that interrupt before it had
+/// the request, so the interrupt can't end the request. StdIn doesn't send
+/// the request and serves the next one.
+#[test]
+fn test_stdin_input_request_given_up_before_it_is_sent() {
+    let stdin = StdinHarness::start();
+
+    // The interrupt comes while StdIn waits for a request
+    stdin.interrupt();
+
+    stdin.send_abandoned_input_request("A> ");
+
+    let (reply_b_rx, _cancel_b_tx) = stdin.send_input_request("B> ");
+    let request_b = stdin.recv_input_request("B> ");
+    stdin.request_sent(&request_b);
+    stdin.receive(stdin.input_reply(Some(&request_b), "for B"));
+
+    assert_eq!(recv_value(&reply_b_rx), "for B");
+}
+
+/// The requester stops waiting for an input request that StdIn has sent.
+/// StdIn stops waiting for its reply and serves the next request.
+#[test]
+fn test_stdin_input_request_given_up_after_it_is_sent() {
+    let stdin = StdinHarness::start();
+
+    let (reply_a_rx, cancel_a_tx) = stdin.send_input_request("A> ");
+    let request_a = stdin.recv_input_request("A> ");
+    stdin.request_sent(&request_a);
+    drop(cancel_a_tx);
+    drop(reply_a_rx);
+
+    let (reply_b_rx, _cancel_b_tx) = stdin.send_input_request("B> ");
+    let request_b = stdin.recv_input_request("B> ");
+    stdin.request_sent(&request_b);
+    stdin.receive(stdin.input_reply(Some(&request_b), "for B"));
+
+    assert_eq!(recv_value(&reply_b_rx), "for B");
+}
+
 /// A disconnected interrupt channel stops StdIn even before the socket
 /// thread has sent the request
 #[test]
@@ -247,6 +290,9 @@ struct StdinHarness {
     request_tx: Sender<StdInRequest>,
     interrupt_tx: Option<Sender<bool>>,
     stopped_rx: Receiver<()>,
+
+    /// Cancel senders of the requests whose requester waits for good
+    waiting: RefCell<Vec<Sender<()>>>,
 }
 
 impl StdinHarness {
@@ -271,29 +317,70 @@ impl StdinHarness {
             request_tx,
             interrupt_tx: Some(interrupt_tx),
             stopped_rx,
+            waiting: RefCell::new(Vec::new()),
         }
     }
 
     /// Hands an input request to StdIn and returns the header of the
-    /// `input_request` it sends and the request's reply channel
+    /// `input_request` it sends and the request's reply channel. The
+    /// requester waits for the reply as long as StdIn runs.
     fn request_input(&self) -> (JupyterHeader, Receiver<amalthea::Result<InputReply>>) {
+        let (reply_rx, cancel_tx) = self.send_input_request("> ");
+        self.waiting.borrow_mut().push(cancel_tx);
+        (self.recv_input_request("> "), reply_rx)
+    }
+
+    /// Hands an input request to StdIn. Returns the request's reply channel
+    /// and the requester's end of its cancel channel: dropping it means the
+    /// requester has stopped waiting.
+    fn send_input_request(
+        &self,
+        prompt: &str,
+    ) -> (Receiver<amalthea::Result<InputReply>>, Sender<()>) {
         let (reply_tx, reply_rx) = bounded(1);
+        let (cancel_tx, cancel_rx) = bounded(0);
         self.request_tx
             .send(StdInRequest::Input(ShellInputRequest {
                 originator: self.originator(),
                 request: InputRequest {
-                    prompt: String::from("> "),
+                    prompt: String::from(prompt),
                     password: false,
                 },
                 reply_tx,
+                cancel_rx,
             }))
             .unwrap();
+        (reply_rx, cancel_tx)
+    }
 
+    /// Hands StdIn an input request whose requester has already stopped
+    /// waiting
+    fn send_abandoned_input_request(&self, prompt: &str) {
+        let (reply_tx, _) = bounded(1);
+        let (_, cancel_rx) = bounded(0);
+        self.request_tx
+            .send(StdInRequest::Input(ShellInputRequest {
+                originator: self.originator(),
+                request: InputRequest {
+                    prompt: String::from(prompt),
+                    password: false,
+                },
+                reply_tx,
+                cancel_rx,
+            }))
+            .unwrap();
+    }
+
+    /// Receives the `input_request` StdIn sends, asserts its prompt, and
+    /// returns its header
+    #[track_caller]
+    fn recv_input_request(&self, prompt: &str) -> JupyterHeader {
         let outbound = self.outbound_rx.recv_timeout(TIMEOUT).unwrap();
         let OutboundMessage::StdIn(Message::InputRequest(request)) = outbound else {
             panic!("Expected an input request");
         };
-        (request.header, reply_rx)
+        assert_eq!(request.content.prompt, prompt);
+        request.header
     }
 
     /// The socket thread sent `request`

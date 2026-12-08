@@ -5,6 +5,7 @@
  *
  */
 
+use crossbeam::channel::Receiver;
 use crossbeam::channel::Sender;
 use serde::Deserialize;
 use serde::Serialize;
@@ -38,6 +39,12 @@ pub struct ShellInputRequest {
     /// The reply channel for this request. The reply to this request, and
     /// only that reply, is sent on it.
     pub reply_tx: Sender<crate::Result<InputReply>>,
+
+    /// Disconnected when the requester stops waiting for the reply, for
+    /// instance because an interrupt ended its execution. Nothing is sent on
+    /// it. StdIn doesn't send a request whose requester no longer waits, and
+    /// stops waiting for the reply when the requester does.
+    pub cancel_rx: Receiver<()>,
 }
 
 impl MessageType for InputRequest {

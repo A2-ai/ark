@@ -297,3 +297,61 @@ fn test_stdin_reply_to_interrupted_prompt_is_dropped() {
 
     assert_eq!(frontend.recv_shell_execute_reply(), input.execution_count);
 }
+
+/// An interrupt that comes while Ark prepares the input request of a
+/// `readline()` prompt, before it is sent, ends the execution and its prompt.
+/// No input request is sent for that prompt, and StdIn doesn't wait on one:
+/// the next `readline()` gets its prompt.
+#[test]
+fn test_stdin_interrupt_before_input_request_is_sent() {
+    let frontend = DummyArkFrontend::lock();
+
+    let options = ExecuteRequestOptions {
+        allow_stdin: true,
+        ..Default::default()
+    };
+    frontend.send_execute_request("readline('first>')", options);
+    frontend.recv_iopub_busy();
+    frontend.recv_iopub_execute_input();
+
+    // Ark takes about 100 ms to prepare the input request. Interrupt now.
+    frontend.send_interrupt_request();
+    frontend.recv_control_interrupt_reply();
+
+    // R prints a newline on interrupt
+    frontend.assert_stream_stderr_contains("\n");
+
+    frontend.recv_iopub_interleaved(&[
+        &[IopubExpectation::BusyControl, IopubExpectation::IdleControl],
+        &[IopubExpectation::IdleShell],
+    ]);
+    frontend.recv_shell_execute_reply();
+
+    // No input request is sent for the interrupted prompt
+    if frontend.stdin_socket.poll_incoming(500).unwrap() {
+        let (_, prompt) = frontend.recv_stdin_input_request_with_header();
+        panic!("Input request `{prompt}` sent for an interrupted execution");
+    }
+
+    let options = ExecuteRequestOptions {
+        allow_stdin: true,
+        ..Default::default()
+    };
+    frontend.send_execute_request("readline('second>')", options);
+    frontend.recv_iopub_busy();
+    let input = frontend.recv_iopub_execute_input();
+
+    // The next prompt comes promptly
+    assert!(
+        frontend.stdin_socket.poll_incoming(5000).unwrap(),
+        "No input request for the next prompt within 5 s"
+    );
+    let (request, prompt) = frontend.recv_stdin_input_request_with_header();
+    assert_eq!(prompt, String::from("second>"));
+    frontend.send_stdin_input_reply_to(&request, String::from("fresh"));
+
+    assert_eq!(frontend.recv_iopub_execute_result(), "[1] \"fresh\"");
+    frontend.recv_iopub_idle();
+
+    assert_eq!(frontend.recv_shell_execute_reply(), input.execution_count);
+}

@@ -75,18 +75,21 @@ impl Shell {
     }
 
     // Simluates an input request. Returns the reply channel and a sender
-    // of it that the caller keeps while it waits: on interrupt StdIn drops
-    // its own sender, and the wait must then end on the interrupt rather
-    // than on a disconnected channel. Ark's `read_console()` keeps a sender
-    // for the same reason.
+    // of it that the caller keeps while it waits, so that the wait ends on
+    // a reply or an interrupt rather than on a disconnected channel. Ark's
+    // `read_console()` keeps a sender for the same reason. Also returns
+    // the request's cancel sender, which the caller drops when it stops
+    // waiting.
     fn prompt_for_input(
         &self,
         originator: Originator,
     ) -> (
         Receiver<amalthea::Result<InputReply>>,
         Sender<amalthea::Result<InputReply>>,
+        Sender<()>,
     ) {
         let (reply_tx, reply_rx) = bounded(1);
+        let (cancel_tx, cancel_rx) = bounded(0);
         if let Err(err) = self
             .stdin_request_tx
             .send(StdInRequest::Input(ShellInputRequest {
@@ -96,11 +99,12 @@ impl Shell {
                     password: false,
                 },
                 reply_tx: reply_tx.clone(),
+                cancel_rx,
             }))
         {
             warn!("Could not prompt for input: {}", err);
         }
-        (reply_rx, reply_tx)
+        (reply_rx, reply_tx, cancel_tx)
     }
 
     // Simulates a UI comm request for a password, carried on StdIn
@@ -190,16 +194,16 @@ impl Shell {
             // Forget interrupts that arrived while no prompt was waiting
             while self.interrupt_rx.try_recv().is_ok() {}
 
-            let (reply_rx, _reply_tx) = self.prompt_for_input(originator.clone());
+            let (reply_rx, _reply_tx, cancel_tx) = self.prompt_for_input(originator.clone());
 
-            // Block for the reply or an interrupt. Control tells StdIn about
-            // an interrupt before it tells us, so StdIn may already have
-            // given up on the request; `_reply_tx` keeps `reply_rx` from
-            // becoming ready in that window.
+            // Block for the reply or an interrupt
             let text = select! {
                 recv(reply_rx) -> reply => reply.unwrap().unwrap().value,
                 recv(self.interrupt_rx) -> _ => String::from("<interrupted>"),
             };
+
+            // Done waiting: StdIn stops waiting too
+            drop(cancel_tx);
 
             // Echo the reply
             self.echo(text);
