@@ -40,7 +40,9 @@ fn handle_help_url(url: String) -> anyhow::Result<()> {
 unsafe fn ps_browse_url_impl(url: SEXP) -> anyhow::Result<SEXP> {
     // Extract URL string for analysis
     let url_string = RObject::view(url).to::<String>()?;
-    let _span = tracing::trace_span!("browseURL", url = %url_string).entered();
+    let _span =
+        tracing::trace_span!("browseURL", url = %amalthea::log_content::Content(&url_string))
+            .entered();
 
     // Handle help server requests.
     if is_help_url(&url_string) {

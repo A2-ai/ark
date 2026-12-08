@@ -87,7 +87,10 @@ impl ReticulateService {
                 break;
             });
 
-            log::trace!("Reticulate: Received message from front end: {msg:?}");
+            log::trace!(
+                "Reticulate: Received message from front end: {}",
+                msg.describe()
+            );
 
             if let CommMsg::Close = msg {
                 break;

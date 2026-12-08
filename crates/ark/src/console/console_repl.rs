@@ -113,7 +113,10 @@ impl PendingInputs {
 
             match annotated {
                 Ok(annotated_code) => {
-                    log::trace!("Annotated code: \n```\n{annotated_code}\n```");
+                    log::trace!(
+                        "Annotated code: {}",
+                        amalthea::log_content::Content(&annotated_code)
+                    );
                     harp::ParseInput::SrcFile(&SrcFile::new_virtual_empty_filename(
                         annotated_code.into(),
                     ))
@@ -948,7 +951,10 @@ impl Console {
         _hist: c_int,
     ) -> ConsoleResult {
         let info = self.prompt_info(prompt);
-        log::trace!("R prompt: {}", info.input_prompt);
+        log::trace!(
+            "R prompt: {}",
+            amalthea::log_content::Content(&info.input_prompt)
+        );
 
         // Continuation prompt for the frontend (i.e. `getOption("continue")`).
         // Passed along with the input prompt to `handle_active_request` and
@@ -1243,7 +1249,10 @@ impl Console {
                             Self::on_console_input(buf, buflen, input).unwrap();
                             return ConsoleResult::NewInput;
                         }
-                        log::warn!("Unexpected R request while waiting for stdin input: {req:?}");
+                        log::warn!(
+                            "Unexpected R request while waiting for stdin input: {}",
+                            req.describe()
+                        );
                         continue;
                     }
 
@@ -1483,7 +1492,10 @@ impl Console {
         // so, we `take()` and clear the `active_request` as we're about to
         // complete it and send a reply to unblock the active Shell request.
         let Some(req) = std::mem::take(&mut self.active_request) else {
-            log::info!("No active request to handle, discarding: {value:?}");
+            log::info!(
+                "No active request to handle, discarding: {}",
+                amalthea::log_content::Redacted(&value)
+            );
             return;
         };
 
@@ -1519,7 +1531,14 @@ impl Console {
         TRY_TASKS.open();
 
         // Now unblock Shell, which sends Idle
-        log::trace!("Sending `execute_reply`: {reply:?}");
+        let outcome = match &reply {
+            Ok(reply) => format!(
+                "{:?}, execution count {}",
+                reply.status, reply.execution_count
+            ),
+            Err(_) => String::from("error"),
+        };
+        log::trace!("Sending `execute_reply`: {outcome}");
         req.reply_tx.send(reply).unwrap();
     }
 
@@ -2159,7 +2178,7 @@ impl Console {
     }
 
     fn handle_kernel_request(&mut self, req: KernelRequest) {
-        log::trace!("Received kernel request {req:?}");
+        log::trace!("Received kernel request {}", req.describe());
 
         match req {
             KernelRequest::CommOpen {
@@ -2229,8 +2248,9 @@ impl Console {
         // Push `\n`
         input.push('\n');
 
-        // Push `\0` (automatically, as it converts to a C string)
-        let input = CString::new(input).unwrap();
+        // Push `\0` (automatically, as it converts to a C string). Input
+        // holding a NUL can't be passed on; the error does not quote it.
+        let input = CString::new(input).map_err(|_| Self::nul_input_error())?;
 
         unsafe {
             libc::strcpy(buf as *mut c_char, input.as_ptr());
@@ -2247,6 +2267,12 @@ impl Console {
     }
 
     // Hitting this means a SINGLE line from the user was longer than the buffer size (>4000 characters)
+    fn nul_input_error() -> amalthea::Error {
+        Error::InvalidConsoleInput(String::from(
+            "Can't pass console input on to R, it contains a NUL character.",
+        ))
+    }
+
     fn buffer_overflow_error() -> amalthea::Error {
         Error::InvalidConsoleInput(String::from(
             "Can't pass console input on to R, a single line exceeds R's internal console buffer size."
@@ -2538,7 +2564,10 @@ impl Console {
             ui.show_message(message);
         } else {
             // Should we emit the message in the Console?
-            log::info!("`show_message`: {message}")
+            log::info!(
+                "`show_message`: {}",
+                amalthea::log_content::Content(&message)
+            )
         }
     }
 

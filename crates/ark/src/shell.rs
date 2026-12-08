@@ -9,6 +9,7 @@ use amalthea::comm::comm_channel::Comm;
 use amalthea::comm::comm_channel::CommMsg;
 use amalthea::language::shell_handler::CommHandled;
 use amalthea::language::shell_handler::ShellHandler;
+use amalthea::log_content::Content;
 use amalthea::socket::comm::CommSocket;
 use amalthea::wire::complete_reply::CompleteReply;
 use amalthea::wire::complete_request::CompleteRequest;
@@ -205,7 +206,7 @@ impl ShellHandler for Shell {
             )
         }
 
-        trace!("Code sent to R: {}", req_clone.code);
+        trace!("Code sent to R: {}", Content(&req_clone.code));
 
         response_rx
     }

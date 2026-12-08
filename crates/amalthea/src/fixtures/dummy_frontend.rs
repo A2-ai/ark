@@ -310,10 +310,16 @@ impl DummyFrontend {
     }
 
     /// Sends a Jupyter message on the Stdin socket as the reply to the
-    /// request whose header is `parent`
-    pub fn send_stdin_reply_to<T: ProtocolMessage>(&self, parent: &JupyterHeader, msg: T) {
+    /// request whose header is `parent`. Returns the reply's `msg_id`.
+    pub fn send_stdin_reply_to<T: ProtocolMessage>(
+        &self,
+        parent: &JupyterHeader,
+        msg: T,
+    ) -> String {
         let message = JupyterMessage::create(msg, Some(parent.clone()), &self.session);
+        let id = message.header.msg_id.clone();
         message.send(&self.stdin_socket).unwrap();
+        id
     }
 
     fn send<T: ProtocolMessage>(socket: &Socket, session: &Session, msg: T) -> String {
@@ -653,9 +659,9 @@ impl DummyFrontend {
     }
 
     /// Send back an `InputReply` over Stdin as the reply to the
-    /// `InputRequest` whose header is `parent`
+    /// `InputRequest` whose header is `parent`. Returns the reply's `msg_id`.
     #[track_caller]
-    pub fn send_stdin_input_reply_to(&self, parent: &JupyterHeader, value: String) {
+    pub fn send_stdin_input_reply_to(&self, parent: &JupyterHeader, value: String) -> String {
         self.send_stdin_reply_to(parent, InputReply { value })
     }
 

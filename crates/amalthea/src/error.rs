@@ -8,11 +8,16 @@
 use std::fmt;
 use std::sync::mpsc::SendError;
 
+use crate::log_content::Content;
+use crate::log_content::Redacted;
 use crate::wire::exception::Exception;
 use crate::wire::jupyter_message::Message;
 
 /// Type representing all errors that can occur inside the Amalthea implementation.
-#[derive(Debug)]
+///
+/// Errors are logged, so their `Display` and `Debug` show the size of the
+/// message content they carry, not the content itself (see
+/// [`crate::log_content`]), and never show the signing key.
 pub enum Error {
     MissingDelimiter,
     InsufficientParts(usize, usize),
@@ -68,43 +73,58 @@ impl fmt::Display for Error {
                     found, expected
                 )
             },
-            Error::InvalidHmac(data, err) => {
+            // The signature, and the hex error that may quote one of its
+            // characters, are not shown
+            Error::InvalidHmac(data, _err) => {
                 write!(
                     f,
-                    "ZeroMQ message HMAC signature {:?} is not a valid hexadecimal value: {}",
-                    data, err
+                    "ZeroMQ message HMAC signature ({} bytes) is not a valid hexadecimal value",
+                    data.len()
                 )
             },
-            Error::BadSignature(sig, err) => {
+            Error::BadSignature(sig, _err) => {
                 write!(
                     f,
-                    "ZeroMQ message HMAC signature {:?} is incorrect: {}",
-                    sig, err
+                    "ZeroMQ message HMAC signature ({} bytes) is incorrect",
+                    sig.len()
                 )
             },
             Error::Utf8Error(part, data, err) => {
                 write!(
                     f,
-                    "Message part '{}' was not valid UTF-8: {} (raw: {:?})",
-                    part, err, data
+                    "Message part '{}' was not valid UTF-8: {} (raw: {})",
+                    part,
+                    err,
+                    Content(data)
                 )
             },
+            // A JSON error may quote the content, so it is redacted too
             Error::JsonParseError(part, str, err) => {
                 write!(
                     f,
                     "Message part '{}' is invalid JSON: {} (raw: {})",
-                    part, err, str
+                    part,
+                    Redacted(err),
+                    Content(str)
                 )
             },
             Error::InvalidPart(part, json, err) => {
                 write!(
                     f,
                     "Message part '{}' does not match schema: {} (raw: {})",
-                    part, err, json
+                    part,
+                    Redacted(err),
+                    Content(json)
                 )
             },
             Error::InvalidMessage(kind, json, err) => {
-                write!(f, "Invalid '{}' message: {} (raw: {})", kind, err, json)
+                write!(
+                    f,
+                    "Invalid '{}' message: {} (raw: {})",
+                    kind,
+                    Redacted(err),
+                    Content(json)
+                )
             },
             Error::UnknownMessageType(kind) => {
                 write!(f, "Unknown message type '{}'", kind)
@@ -130,8 +150,7 @@ impl fmt::Display for Error {
             Error::HmacKeyInvalid(str, err) => {
                 write!(
                     f,
-                    "The HMAC supplied signing key '{}' ({} bytes) cannot be used: {}",
-                    str,
+                    "The HMAC supplied signing key ({} bytes) cannot be used: {}",
                     str.len(),
                     err
                 )
@@ -161,7 +180,12 @@ impl fmt::Display for Error {
                 )
             },
             Error::UnsupportedMessage(ref msg, ref socket) => {
-                write!(f, "Unsupported message received on '{}': {:?}", socket, msg)
+                write!(
+                    f,
+                    "Unsupported message received on '{}': {}",
+                    socket,
+                    msg.describe()
+                )
             },
             Error::SendError(err) => {
                 write!(f, "{}", err)
@@ -191,8 +215,10 @@ impl fmt::Display for Error {
             Error::InvalidCommMessage(id, msg, err) => {
                 write!(
                     f,
-                    "Message '{}' sent to comm '{}' is invalid: {}",
-                    msg, id, err
+                    "Message {} sent to comm '{}' is invalid: {}",
+                    Content(msg),
+                    id,
+                    Redacted(err)
                 )
             },
             Error::InvalidConsoleInput(message) => {
@@ -214,9 +240,21 @@ impl fmt::Display for Error {
     }
 }
 
-impl<T: std::fmt::Debug> From<SendError<T>> for Error {
-    fn from(err: SendError<T>) -> Self {
-        Self::SendError(format!("Could not send {:?} to channel.", err.0))
+/// Shows the same as `Display`, so that logging an error with `{err:?}` does
+/// not show the content it carries.
+impl fmt::Debug for Error {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        fmt::Display::fmt(self, f)
+    }
+}
+
+impl<T> From<SendError<T>> for Error {
+    fn from(_err: SendError<T>) -> Self {
+        // The type of what could not be sent, not its content
+        Self::SendError(format!(
+            "Could not send {} to channel.",
+            std::any::type_name::<T>()
+        ))
     }
 }
 
@@ -226,4 +264,37 @@ macro_rules! anyhow {
         let message = anyhow::anyhow!($($rest, )*);
         $crate::error::Error::Anyhow(message)
     }}
+}
+
+#[cfg(test)]
+mod tests {
+    use hmac::Hmac;
+    use hmac::KeyInit;
+    use hmac::Mac;
+    use sha2::Sha256;
+
+    use super::Error;
+
+    #[test]
+    fn test_invalid_hmac_shows_no_signature() {
+        let signature = b"5ec2e7a9zq".to_vec();
+        let err = hex::decode(&signature).unwrap_err();
+        let err = Error::InvalidHmac(signature, err);
+        assert_eq!(
+            format!("{err:?}"),
+            "ZeroMQ message HMAC signature (10 bytes) is not a valid hexadecimal value"
+        );
+    }
+
+    #[test]
+    fn test_bad_signature_shows_no_signature() {
+        let signature = hex::decode("5ec2e7a9").unwrap();
+        let mac = Hmac::<Sha256>::new_from_slice(b"key").unwrap();
+        let err = mac.verify_slice(&signature).unwrap_err();
+        let err = Error::BadSignature(signature, err);
+        assert_eq!(
+            format!("{err:?}"),
+            "ZeroMQ message HMAC signature (4 bytes) is incorrect"
+        );
+    }
 }

@@ -24,6 +24,7 @@ use crate::error::Error;
 use crate::language::control_handler::ControlHandler;
 use crate::language::server_handler::ServerHandler;
 use crate::language::shell_handler::ShellHandler;
+use crate::log_content;
 use crate::registration_file::RegistrationFile;
 use crate::session::Session;
 use crate::socket::control::Control;
@@ -87,6 +88,13 @@ pub fn connect(
     let ctx = zmq::Context::new();
 
     let session = Session::create(connection_file.key.as_str())?;
+
+    if log_content::unsafe_log_content() {
+        log::warn!(
+            "`{}` is set: the log holds the content of Jupyter messages, which may include secrets",
+            log_content::UNSAFE_LOG_CONTENT_VAR
+        );
+    }
 
     // Channels for communication of outbound messages between the
     // socket threads and the 0MQ forwarding thread

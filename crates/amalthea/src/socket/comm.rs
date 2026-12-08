@@ -15,6 +15,8 @@ use stdext::result::ResultExt;
 use crate::comm::base_comm::json_rpc_error;
 use crate::comm::base_comm::JsonRpcErrorCode;
 use crate::comm::comm_channel::CommMsg;
+use crate::log_content::json_rpc_method;
+use crate::log_content::Redacted;
 use crate::socket::iopub::IOPubMessage;
 
 /// A sender for outgoing comm messages that routes through the IOPub channel.
@@ -163,36 +165,52 @@ impl CommSocket {
         let json = match serde_json::from_value::<Reqs>(data.clone()) {
             Ok(m) => {
                 let _span =
-                    tracing::trace_span!("comm handler", name = ?self.comm_name, request = ?m)
+                    tracing::trace_span!("comm handler", name = ?self.comm_name, request = ?Redacted(&m))
                         .entered();
                 match request_handler(m) {
                     Ok(reply) => match serde_json::to_value(reply) {
                         Ok(value) => value,
                         Err(err) => {
+                            log::trace!(
+                                "Failed to serialise reply for {} request: {err}",
+                                self.comm_name
+                            );
                             let message = format!(
                                         "Failed to serialise reply for {} request: {err} (request: {data:})",
                                         self.comm_name
                                     );
-                            log::trace!("{message}");
                             json_rpc_error(JsonRpcErrorCode::InternalError, message)
                         },
                     },
                     Err(err) => {
+                        // The handler's error may quote the request or R's
+                        // output. The reply to the frontend keeps it.
+                        log::trace!(
+                            "Failed to process {} request {:?}: {}",
+                            self.comm_name,
+                            json_rpc_method(&data),
+                            Redacted(&err)
+                        );
                         let message = format!(
                             "Failed to process {} request: {err} (request: {data:})",
                             self.comm_name
                         );
-                        log::trace!("{message}");
                         json_rpc_error(JsonRpcErrorCode::InternalError, message)
                     },
                 }
             },
             Err(err) => {
+                // The parse error may quote the request's values
+                log::trace!(
+                    "No handler for {} request {:?} (method not found): {}",
+                    self.comm_name,
+                    json_rpc_method(&data),
+                    Redacted(&err)
+                );
                 let message = format!(
                     "No handler for {} request (method not found): {err:} (request: {data:})",
                     self.comm_name
                 );
-                log::trace!("{message}");
                 json_rpc_error(JsonRpcErrorCode::MethodNotFound, message)
             },
         };

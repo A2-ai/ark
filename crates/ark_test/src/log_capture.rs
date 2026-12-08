@@ -36,6 +36,67 @@ pub fn install_log_capture() {
     log::set_max_level(log::LevelFilter::Trace);
 }
 
+/// Install a process-wide capture of `tracing` spans and events, into the same
+/// records as [`install_log_capture()`]. A span is captured when it is created,
+/// as `span <name>; <field>=<value> ...`, and again when a field is recorded
+/// later; an event as its fields. Covers every thread, the kernel's included.
+///
+/// Like `log`'s, the global subscriber can only be set once per process. While
+/// it is set, `tracing` no longer forwards spans to the `log` crate.
+pub fn install_trace_capture() {
+    use tracing_subscriber::layer::SubscriberExt;
+
+    let subscriber = tracing_subscriber::registry().with(CapturingLayer);
+    tracing::subscriber::set_global_default(subscriber).unwrap();
+}
+
+struct CapturingLayer;
+
+impl<S> tracing_subscriber::Layer<S> for CapturingLayer
+where
+    S: tracing::Subscriber,
+{
+    fn on_new_span(
+        &self,
+        attrs: &tracing::span::Attributes<'_>,
+        _id: &tracing::span::Id,
+        _ctx: tracing_subscriber::layer::Context<'_, S>,
+    ) {
+        let mut fields = FieldsVisitor(format!("span {};", attrs.metadata().name()));
+        attrs.record(&mut fields);
+        MESSAGES.lock().unwrap().push(fields.0);
+    }
+
+    fn on_record(
+        &self,
+        _id: &tracing::span::Id,
+        values: &tracing::span::Record<'_>,
+        _ctx: tracing_subscriber::layer::Context<'_, S>,
+    ) {
+        let mut fields = FieldsVisitor(String::from("span record;"));
+        values.record(&mut fields);
+        MESSAGES.lock().unwrap().push(fields.0);
+    }
+
+    fn on_event(
+        &self,
+        event: &tracing::Event<'_>,
+        _ctx: tracing_subscriber::layer::Context<'_, S>,
+    ) {
+        let mut fields = FieldsVisitor(String::from("event;"));
+        event.record(&mut fields);
+        MESSAGES.lock().unwrap().push(fields.0);
+    }
+}
+
+struct FieldsVisitor(String);
+
+impl tracing::field::Visit for FieldsVisitor {
+    fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+        self.0.push_str(&format!(" {}={:?}", field.name(), value));
+    }
+}
+
 /// Wait for a captured record containing `substring`.
 #[track_caller]
 pub fn wait_for_captured_log(substring: &str, timeout: Duration) {
@@ -57,4 +118,9 @@ pub fn wait_for_captured_log(substring: &str, timeout: Duration) {
 
         std::thread::sleep(Duration::from_millis(10));
     }
+}
+
+/// All captured records so far, in the order they were logged.
+pub fn captured_logs() -> Vec<String> {
+    MESSAGES.lock().unwrap().clone()
 }

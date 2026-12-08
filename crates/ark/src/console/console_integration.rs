@@ -9,6 +9,9 @@
 
 use std::rc::Rc;
 
+use amalthea::log_content::json_rpc_method;
+use amalthea::log_content::Content;
+
 use super::*;
 use crate::data_explorer::r_data_explorer::DataExplorerMode;
 use crate::data_explorer::r_data_explorer::InlineDataExplorerData;
@@ -78,7 +81,10 @@ impl Console {
 
     pub(crate) fn is_help_url(&self, url: &str) -> bool {
         let Some(HelpPorts { r_port, .. }) = self.help_ports.get() else {
-            log::error!("No help port is available to check if '{url}' is a help url. Is the help comm open?");
+            log::error!(
+                "No help port is available to check if URL {} is a help url. Is the help comm open?",
+                Content(&url)
+            );
             // Fail to recognize this as a help url, allow any fallbacks methods to run instead.
             return false;
         };
@@ -305,7 +311,11 @@ impl UiCommRef<'_> {
         &self,
         request: UiFrontendRequest,
     ) -> anyhow::Result<FrontendCallOutcome> {
-        log::trace!("Calling frontend method {request:?}");
+        let method = frontend_method(&request);
+        log::trace!(
+            "Calling frontend method `{method}`, params {}",
+            Content(&request)
+        );
 
         let (reply_tx, reply_rx) = bounded(1);
 
@@ -339,6 +349,8 @@ impl UiCommRef<'_> {
                 JsonRpcReply::Result(reply) => {
                     // Deserialize to Rust first to verify the OpenRPC contract.
                     // Errors are propagated to R.
+                    // This error is returned to R, not logged, and keeps the
+                    // details of the request and the parse error.
                     if let Err(err) = ui_frontend_reply_from_value(reply.result.clone(), &request) {
                         return Err(anyhow!(
                             "Can't deserialize RPC reply for {request:?}:\n{err:?}"
@@ -360,4 +372,13 @@ impl UiCommRef<'_> {
             StdInRpcReply::Interrupt => Ok(FrontendCallOutcome::Interrupted),
         }
     }
+}
+
+/// The method of a frontend request, e.g. `ask_for_password`, without its
+/// params (which may hold a prompt or a default value).
+fn frontend_method(request: &UiFrontendRequest) -> String {
+    serde_json::to_value(request)
+        .ok()
+        .and_then(|value| json_rpc_method(&value).map(String::from))
+        .unwrap_or_default()
 }

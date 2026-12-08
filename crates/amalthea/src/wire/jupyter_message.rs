@@ -20,6 +20,7 @@ use super::welcome::Welcome;
 use crate::comm::base_comm::JsonRpcReply;
 use crate::comm::ui_comm::UiFrontendRequest;
 use crate::error::Error;
+use crate::log_content::MessageSummary;
 use crate::session::Session;
 use crate::socket::Socket;
 use crate::wire::comm_close::CommClose;
@@ -353,6 +354,15 @@ impl Message {
         Ok(())
     }
 
+    /// Describes this message for a log line: its type, ids and content
+    /// size, never its content (see [`crate::log_content`]).
+    pub fn describe(&self) -> String {
+        match WireMessage::try_from(self) {
+            Ok(msg) => msg.describe().to_string(),
+            Err(_) => String::from("<message that can't be serialized>"),
+        }
+    }
+
     pub fn parent_header(&self) -> Option<&JupyterHeader> {
         match self {
             Self::KernelInfoReply(msg) => msg.parent_header.as_ref(),
@@ -402,6 +412,16 @@ impl<T> JupyterMessage<T>
 where
     T: ProtocolMessage,
 {
+    /// Describes this message for a log line: its type, ids and content
+    /// size, never its content (see [`crate::log_content`]).
+    pub fn describe(&self) -> MessageSummary<'_, T> {
+        MessageSummary {
+            header: &self.header,
+            parent_header: self.parent_header.as_ref(),
+            content: &self.content,
+        }
+    }
+
     /// Sends this Jupyter message to the designated ZeroMQ socket.
     pub fn send(self, socket: &Socket) -> Result<(), Error> {
         let msg = WireMessage::try_from(&self)?;

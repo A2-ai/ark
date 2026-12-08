@@ -19,6 +19,7 @@ use amalthea::comm::ui_comm::UiBackendReply;
 use amalthea::comm::ui_comm::UiBackendRequest;
 use amalthea::comm::ui_comm::UiFrontendEvent;
 use amalthea::comm::ui_comm::WorkingDirectoryParams;
+use amalthea::log_content::Content;
 use harp::eval::parse_eval_global;
 use harp::exec::RFunction;
 use harp::exec::RFunctionExt;
@@ -97,7 +98,11 @@ impl UiComm {
     pub(crate) fn new(comm_open_data: Value) -> Self {
         let comm_open_data: UiCommOpenData =
             serde_json::from_value(comm_open_data).unwrap_or_else(|err| {
-                log::warn!("Failed to deserialize UI comm_open data: {err:?}");
+                // The parse error may quote the data
+                log::warn!(
+                    "Failed to deserialize UI comm_open data: {}",
+                    amalthea::log_content::Redacted(&err)
+                );
                 UiCommOpenData {
                     console_width: None,
                 }
@@ -196,7 +201,7 @@ impl UiComm {
     }
 
     fn handle_evaluate_code(&self, params: EvaluateCodeParams) -> anyhow::Result<UiBackendReply> {
-        log::trace!("Evaluating code: {}", params.code);
+        log::trace!("Evaluating code: {}", Content(&params.code));
 
         let mut capture = if Console::is_initialized() {
             Console::get_mut().start_capture()

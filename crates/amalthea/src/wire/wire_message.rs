@@ -14,6 +14,8 @@ use serde_json::value::Value;
 use sha2::Sha256;
 
 use crate::error::Error;
+use crate::log_content::Content;
+use crate::log_content::MessageSummary;
 use crate::socket::Socket;
 use crate::wire::header::JupyterHeader;
 use crate::wire::jupyter_message::JupyterMessage;
@@ -53,6 +55,16 @@ impl WireMessage {
     pub fn read_from_socket(socket: &Socket) -> Result<WireMessage, Error> {
         let bufs = socket.recv_multipart()?;
         Self::from_buffers(bufs, &socket.session.hmac)
+    }
+
+    /// Describes this message for a log line: its type, ids and content
+    /// size, never its content (see [`crate::log_content`]).
+    pub fn describe(&self) -> MessageSummary<'_, Value> {
+        MessageSummary {
+            header: &self.header,
+            parent_header: self.parent_header.as_ref(),
+            content: &self.content,
+        }
     }
 
     /// Return the Jupyter type of the message.
@@ -192,17 +204,22 @@ impl WireMessage {
         match &self.parent_header {
             Some(parent) => {
                 trace!(
-                    "Sending '{}' message (reply to '{}') via {} socket",
+                    "Sending '{}' message {} (reply to '{}' {}) via {} socket, content {}",
                     self.msg_type(),
+                    self.header.msg_id,
                     parent.msg_type,
-                    socket.name
+                    parent.msg_id,
+                    socket.name,
+                    Content(&self.content)
                 );
             },
             None => {
                 trace!(
-                    "Sending '{}' message via {} socket",
+                    "Sending '{}' message {} via {} socket, content {}",
                     self.msg_type(),
-                    socket.name
+                    self.header.msg_id,
+                    socket.name,
+                    Content(&self.content)
                 );
             },
         }

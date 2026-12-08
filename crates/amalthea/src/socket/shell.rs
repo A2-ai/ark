@@ -26,6 +26,7 @@ use crate::error::Error;
 use crate::language::server_handler::ServerHandler;
 use crate::language::shell_handler::CommHandled;
 use crate::language::shell_handler::ShellHandler;
+use crate::log_content::Content;
 use crate::socket::comm::CommInitiator;
 use crate::socket::comm::CommSocket;
 use crate::socket::iopub::IOPubContextChannel;
@@ -218,7 +219,10 @@ impl Shell {
 
             CommEvent::Message(comm_id, msg) => {
                 let Some(comm) = self.open_comms.iter().find(|c| c.comm_id == comm_id) else {
-                    log::warn!("Received message for unknown comm channel {comm_id}: {msg:?}");
+                    log::warn!(
+                        "Received message for unknown comm channel {comm_id}: {}",
+                        msg.describe()
+                    );
                     return;
                 };
 
@@ -329,7 +333,7 @@ impl Shell {
             .send(status(req.clone(), ExecutionState::Busy))
             .unwrap();
 
-        log::info!("Received shell request: {req:?}");
+        log::info!("Received shell request: {}", req.describe());
 
         // Handle the message!
         //
@@ -374,7 +378,7 @@ impl Shell {
             .send(status(req.clone(), ExecutionState::Busy))
             .unwrap();
 
-        log::info!("Received shell request: {req:?}");
+        log::info!("Received shell request: {}", req.describe());
 
         // FIXME: We should ideally not pass the originator to the language kernel
         let originator = Originator::from(&req);
@@ -448,7 +452,7 @@ impl Shell {
             .send(status(req.clone(), ExecutionState::Busy))
             .unwrap();
 
-        log::info!("Received shell request: {req:?}");
+        log::info!("Received shell request: {}", req.describe());
 
         let (result, done_rx) = handler(self, &req);
 
@@ -551,7 +555,12 @@ impl Shell {
         open_comms: &mut Vec<CommSocket>,
         msg: &CommOpen,
     ) -> (crate::Result<()>, Option<Receiver<()>>) {
-        log::info!("Received request to open comm: {msg:?}");
+        log::info!(
+            "Received request to open comm {} `{}`, data {}",
+            msg.comm_id,
+            msg.target_name,
+            Content(&msg.data)
+        );
 
         // Process the comm open request
         let (result, done_rx) =
@@ -601,8 +610,9 @@ impl Shell {
 
         let Some(comm) = open_comms.iter().find(|c| c.comm_id == msg.comm_id) else {
             log::warn!(
-                "Received message for unknown comm channel {}: {comm_msg:?}",
-                msg.comm_id
+                "Received message for unknown comm channel {}: {}",
+                msg.comm_id,
+                comm_msg.describe()
             );
             return (Ok(()), None);
         };

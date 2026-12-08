@@ -61,6 +61,7 @@ jobs:
             dplyr
             haven
             htmltools
+            later
             R6
             ragg
             readr

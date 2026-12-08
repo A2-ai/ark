@@ -9,6 +9,8 @@ use serde_json::Value;
 use strum_macros::EnumString;
 
 use super::ui_comm::UiFrontendRequest;
+use crate::log_content::json_rpc_method;
+use crate::log_content::Content;
 use crate::wire::header::JupyterHeader;
 use crate::wire::jupyter_message::MessageType;
 
@@ -86,6 +88,41 @@ pub enum CommMsg {
 
     /// A message indicating that the comm channel should be closed.
     Close,
+}
+
+impl CommMsg {
+    /// Describes this message for a log line: its kind, RPC id, JSON-RPC
+    /// `method` and payload size, never its payload (see
+    /// [`crate::log_content`]).
+    pub fn describe(&self) -> String {
+        match self {
+            CommMsg::Open { target_name, data } => {
+                format!("open `{target_name}`, data {}", Content(data))
+            },
+            CommMsg::Rpc { id, data, .. } => {
+                format!("rpc {id}{}, data {}", method_of(data), Content(data))
+            },
+            CommMsg::Data(data) => format!("data{}, data {}", method_of(data), Content(data)),
+            CommMsg::DataWithParent {
+                parent_header,
+                data,
+            } => format!(
+                "data{} (parent {}), data {}",
+                method_of(data),
+                parent_header.msg_id,
+                Content(data)
+            ),
+            CommMsg::Close => String::from("close"),
+        }
+    }
+}
+
+/// The JSON-RPC `method` of a comm payload, for a log line, e.g. `` `show_url` ``.
+fn method_of(data: &Value) -> String {
+    match json_rpc_method(data) {
+        Some(method) => format!(" `{method}`"),
+        None => String::new(),
+    }
 }
 
 impl MessageType for UiFrontendRequest {
