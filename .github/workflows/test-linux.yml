@@ -99,11 +99,6 @@ jobs:
         run: |
           echo "LD_LIBRARY_PATH=$(R RHOME)/lib" >> $GITHUB_ENV
 
-      - name: Setup SSH access
-        uses: mxschmitt/action-tmate@v3
-        if: ${{ inputs.ssh }}
-        timeout-minutes: 30
-
       - name: Build
         run: |
           cargo build ${{ matrix.config.flavor == 'release' && '--release' || '' }}
