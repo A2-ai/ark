@@ -12,6 +12,7 @@ use serde::Serialize;
 use super::originator::Originator;
 use crate::comm::base_comm::JsonRpcReply;
 use crate::comm::ui_comm::UiFrontendRequest;
+use crate::wire::input_reply::InputReply;
 use crate::wire::jupyter_message::MessageType;
 
 /// Represents a request from the kernel to the frontend to prompt the user for
@@ -33,6 +34,10 @@ pub struct ShellInputRequest {
 
     /// The input request itself
     pub request: InputRequest,
+
+    /// The reply channel for this request. The reply to this request, and
+    /// only that reply, is sent on it.
+    pub reply_tx: Sender<crate::Result<InputReply>>,
 }
 
 impl MessageType for InputRequest {

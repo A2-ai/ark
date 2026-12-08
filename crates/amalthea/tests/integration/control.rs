@@ -13,8 +13,12 @@ use amalthea::wire::interrupt_reply::InterruptReply;
 use amalthea::wire::jupyter_message::Status;
 use amalthea::wire::shutdown_reply::ShutdownReply;
 use amalthea::wire::shutdown_request::ShutdownRequest;
+use crossbeam::channel::Sender;
 
-pub struct Control {}
+pub struct Control {
+    /// Tells the shell's prompts that an interrupt was requested
+    pub interrupt_tx: Sender<()>,
+}
 
 impl ControlHandler for Control {
     fn handle_shutdown_request(&self, msg: &ShutdownRequest) -> Result<ShutdownReply, Exception> {
@@ -26,7 +30,7 @@ impl ControlHandler for Control {
     }
 
     fn handle_interrupt_request(&self) -> Result<InterruptReply, Exception> {
-        // NYI
+        self.interrupt_tx.send(()).unwrap();
         Ok(InterruptReply { status: Status::Ok })
     }
 

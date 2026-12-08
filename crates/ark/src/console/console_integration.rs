@@ -326,7 +326,13 @@ impl UiCommRef<'_> {
         // Block for reply
         let reply = reply_rx.recv()?;
 
-        log::trace!("Got reply from frontend method: {reply:?}");
+        // Log the kind of reply only, never its content
+        let reply_kind = match &reply {
+            StdInRpcReply::Reply(JsonRpcReply::Result(_)) => "result",
+            StdInRpcReply::Reply(JsonRpcReply::Error(_)) => "error",
+            StdInRpcReply::Interrupt => "interrupt",
+        };
+        log::trace!("Got reply from frontend method: {reply_kind}");
 
         match reply {
             StdInRpcReply::Reply(reply) => match reply {
