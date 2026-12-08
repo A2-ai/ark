@@ -562,7 +562,11 @@ fn socket_bridge_thread(
                 continue;
             }
 
-            debug_panic!("Could not find readable message");
+            // Nothing is readable any more. Sending a StdIn request reads
+            // the messages waiting on StdIn (see `send_stdin_request()`), so
+            // StdIn may have been counted by `poll()` and drained since. Poll
+            // again.
+            break;
         }
     }
 }
@@ -571,7 +575,7 @@ fn socket_bridge_thread(
 ///
 /// The messages already received on the socket are forwarded to the StdIn
 /// thread first, then the request is sent, then `StdInInbound::RequestSent`
-/// is forwarded. This thread owns the socket, so these three steps can't
+/// with the request's id is forwarded. This thread owns the socket, so these three steps can't
 /// interleave with receiving: the StdIn thread can tell the messages received
 /// before the request was sent, which can't answer it, from those received
 /// after.
@@ -587,9 +591,18 @@ fn send_stdin_request(
         }
     }
 
+    let request_id = match &request {
+        Message::InputRequest(request) => request.header.msg_id.clone(),
+        Message::CommRequest(request) => request.header.msg_id.clone(),
+        _ => {
+            debug_panic!("Unexpected message type for a StdIn request");
+            String::new()
+        },
+    };
+
     let result = request.send(socket);
 
-    if let Err(err) = inbound_tx.send(StdInInbound::RequestSent) {
+    if let Err(err) = inbound_tx.send(StdInInbound::RequestSent(request_id)) {
         log::trace!("StdIn thread is gone: {err:?}");
     }
 
@@ -828,9 +841,12 @@ pub(crate) fn port_from_socket(socket: &Socket) -> crate::Result<u16> {
 
 #[cfg(test)]
 mod tests {
+    use std::time::Duration;
+
     use crossbeam::channel::unbounded;
 
     use super::send_stdin_request;
+    use super::socket_bridge_thread;
     use crate::session::Session;
     use crate::socket::stdin::StdInInbound;
     use crate::socket::Socket;
@@ -838,6 +854,7 @@ mod tests {
     use crate::wire::input_request::InputRequest;
     use crate::wire::jupyter_message::JupyterMessage;
     use crate::wire::jupyter_message::Message;
+    use crate::wire::jupyter_message::OutboundMessage;
 
     /// A reply already received on the socket when a request is sent is
     /// forwarded before `RequestSent`, so StdIn can tell it was received
@@ -846,52 +863,28 @@ mod tests {
     fn test_send_stdin_request_forwards_received_messages_first() {
         let session = Session::create("").unwrap();
         let ctx = zmq::Context::new();
-        let endpoint = String::from("inproc://send-stdin-request");
-        let kernel_socket = Socket::new_pair(
-            session.clone(),
-            ctx.clone(),
-            String::from("Stdin"),
-            None,
-            endpoint.clone(),
-            true,
-        )
-        .unwrap();
-        let frontend_socket = Socket::new_pair(
-            session.clone(),
-            ctx,
-            String::from("Frontend"),
-            None,
-            endpoint,
-            false,
-        )
-        .unwrap();
+        let (kernel_socket, frontend_socket) = socket_pair(&session, &ctx, "stdin");
 
         // A reply to an earlier request is waiting on the socket
-        let stale = InputReply {
-            value: String::from("stale"),
-        };
-        JupyterMessage::create(stale, None, &session)
+        input_reply(&session, "stale")
             .send(&frontend_socket)
             .unwrap();
         assert!(kernel_socket.poll_incoming(10000).unwrap());
 
         let (inbound_tx, inbound_rx) = unbounded();
-        let request = InputRequest {
-            prompt: String::from("> "),
-            password: false,
-        };
-        let request = Message::InputRequest(JupyterMessage::create(request, None, &session));
-        send_stdin_request(&kernel_socket, &inbound_tx, request).unwrap();
+        let request = input_request(&session);
+        let request_id = request.header.msg_id.clone();
+        send_stdin_request(&kernel_socket, &inbound_tx, Message::InputRequest(request)).unwrap();
 
         let StdInInbound::Message(Ok(Message::InputReply(reply))) = inbound_rx.try_recv().unwrap()
         else {
             panic!("Expected the waiting reply first");
         };
         assert_eq!(reply.content.value, "stale");
-        assert!(matches!(
-            inbound_rx.try_recv().unwrap(),
-            StdInInbound::RequestSent
-        ));
+        let StdInInbound::RequestSent(sent_id) = inbound_rx.try_recv().unwrap() else {
+            panic!("Expected `RequestSent`");
+        };
+        assert_eq!(sent_id, request_id);
         assert!(inbound_rx.try_recv().is_err());
 
         // The request reached the frontend
@@ -899,5 +892,116 @@ mod tests {
             Message::read_from_socket(&frontend_socket).unwrap(),
             Message::InputRequest(_)
         ));
+    }
+
+    /// `poll()` reports both the outbound notification and a reply waiting on
+    /// StdIn. Sending the StdIn request forwards that reply, so StdIn is no
+    /// longer readable when the bridge gets to it. The bridge must carry on.
+    #[test]
+    fn test_socket_bridge_survives_stdin_drained_by_request() {
+        let session = Session::create("").unwrap();
+        let ctx = zmq::Context::new();
+        let (notif_rx_socket, notif_tx_socket) = socket_pair(&session, &ctx, "notif");
+        let (stdin_socket, frontend_socket) = socket_pair(&session, &ctx, "stdin");
+        let (iopub_socket, _iopub_frontend_socket) = socket_pair(&session, &ctx, "iopub");
+        let (stdin_inbound_tx, stdin_inbound_rx) = unbounded();
+        let (iopub_inbound_tx, _iopub_inbound_rx) = unbounded();
+        let (zmq_outbound_tx, zmq_outbound_rx) = unbounded();
+
+        // Make both sockets readable before the bridge polls them: a reply
+        // waits on StdIn, and a StdIn request is queued and notified
+        input_reply(&session, "stale")
+            .send(&frontend_socket)
+            .unwrap();
+        assert!(stdin_socket.poll_incoming(10000).unwrap());
+        zmq_outbound_tx
+            .send(OutboundMessage::StdIn(Message::InputRequest(
+                input_request(&session),
+            )))
+            .unwrap();
+        notif_tx_socket.socket.send(zmq::Message::new(), 0).unwrap();
+        assert!(notif_rx_socket.poll_incoming(10000).unwrap());
+
+        let bridge = std::thread::spawn(move || {
+            socket_bridge_thread(
+                notif_rx_socket,
+                stdin_socket,
+                stdin_inbound_tx,
+                iopub_socket,
+                iopub_inbound_tx,
+                zmq_outbound_rx,
+            )
+        });
+
+        let timeout = Duration::from_secs(10);
+        assert!(matches!(
+            stdin_inbound_rx.recv_timeout(timeout).unwrap(),
+            StdInInbound::Message(Ok(Message::InputReply(_)))
+        ));
+        assert!(matches!(
+            stdin_inbound_rx.recv_timeout(timeout).unwrap(),
+            StdInInbound::RequestSent(_)
+        ));
+
+        // The bridge still forwards what the frontend sends next. The pause
+        // lets the bridge go through the rest of the sockets `poll()`
+        // counted first; a message sent at once could make StdIn readable
+        // again before the bridge gets to it.
+        std::thread::sleep(Duration::from_millis(200));
+        assert!(!bridge.is_finished());
+        input_reply(&session, "next")
+            .send(&frontend_socket)
+            .unwrap();
+        let StdInInbound::Message(Ok(Message::InputReply(reply))) =
+            stdin_inbound_rx.recv_timeout(timeout).unwrap()
+        else {
+            panic!("Expected the next reply");
+        };
+        assert_eq!(reply.content.value, "next");
+    }
+
+    /// A connected pair of inproc sockets: (kernel side, frontend side)
+    fn socket_pair(session: &Session, ctx: &zmq::Context, name: &str) -> (Socket, Socket) {
+        let endpoint = format!("inproc://{name}");
+        let bound = Socket::new_pair(
+            session.clone(),
+            ctx.clone(),
+            format!("{name}-kernel"),
+            None,
+            endpoint.clone(),
+            true,
+        )
+        .unwrap();
+        let connected = Socket::new_pair(
+            session.clone(),
+            ctx.clone(),
+            format!("{name}-frontend"),
+            None,
+            endpoint,
+            false,
+        )
+        .unwrap();
+
+        // Don't let pending messages block the context's termination when a
+        // test fails with sockets still open
+        bound.socket.set_linger(0).unwrap();
+        connected.socket.set_linger(0).unwrap();
+
+        (bound, connected)
+    }
+
+    fn input_reply(session: &Session, value: &str) -> JupyterMessage<InputReply> {
+        let reply = InputReply {
+            value: String::from(value),
+        };
+        JupyterMessage::create(reply, None, session)
+    }
+
+    fn input_request(session: &Session) -> JupyterMessage<InputRequest> {
+        let request = InputRequest {
+            prompt: String::from("> "),
+            password: false,
+        };
+        JupyterMessage::create(request, None, session)
     }
 }

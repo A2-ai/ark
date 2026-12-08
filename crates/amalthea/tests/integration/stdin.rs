@@ -9,6 +9,8 @@ use std::time::Duration;
 
 use amalthea::comm::base_comm::JsonRpcReply;
 use amalthea::comm::base_comm::JsonRpcResult;
+use amalthea::comm::ui_comm::AskForPasswordParams;
+use amalthea::comm::ui_comm::UiFrontendRequest;
 use amalthea::session::Session;
 use amalthea::socket::stdin::StdInInbound;
 use amalthea::socket::stdin::StdInRequest;
@@ -17,6 +19,8 @@ use amalthea::wire::header::JupyterHeader;
 use amalthea::wire::input_reply::InputReply;
 use amalthea::wire::input_request::InputRequest;
 use amalthea::wire::input_request::ShellInputRequest;
+use amalthea::wire::input_request::StdInRpcReply;
+use amalthea::wire::input_request::UiCommFrontendRequest;
 use amalthea::wire::jupyter_message::JupyterMessage;
 use amalthea::wire::jupyter_message::Message;
 use amalthea::wire::jupyter_message::OutboundMessage;
@@ -150,9 +154,9 @@ fn test_stdin_input_reply_of_wrong_kind_is_dropped() {
 fn test_stdin_reply_received_before_request_was_sent_is_dropped() {
     let stdin = StdinHarness::start();
 
-    let (_, reply_rx) = stdin.request_input();
+    let (request, reply_rx) = stdin.request_input();
     stdin.receive(stdin.input_reply(None, "stale"));
-    stdin.request_sent();
+    stdin.request_sent(&request);
     stdin.receive(stdin.input_reply(None, "fresh"));
 
     assert_eq!(recv_value(&reply_rx), "fresh");
@@ -168,12 +172,12 @@ fn test_stdin_reply_to_abandoned_request_does_not_reach_next_request() {
 
     // Request A. The backend still holds A's channel but no longer reads it.
     let (request_a, reply_a_rx) = stdin.request_input();
-    stdin.request_sent();
+    stdin.request_sent(&request_a);
     stdin.receive(stdin.input_reply(Some(&request_a), "for A"));
 
     // Request B
     let (request_b, reply_b_rx) = stdin.request_input();
-    stdin.request_sent();
+    stdin.request_sent(&request_b);
     stdin.receive(stdin.input_reply(Some(&request_b), "for B"));
 
     assert_eq!(recv_value(&reply_b_rx), "for B");
@@ -188,16 +192,51 @@ fn test_stdin_reply_to_dropped_request_channel_is_dropped() {
     let stdin = StdinHarness::start();
 
     let (request_a, reply_a_rx) = stdin.request_input();
-    stdin.request_sent();
+    stdin.request_sent(&request_a);
     drop(reply_a_rx);
     stdin.receive(stdin.input_reply(Some(&request_a), "for A"));
 
     let (request_b, reply_b_rx) = stdin.request_input();
-    stdin.request_sent();
+    stdin.request_sent(&request_b);
     stdin.receive(stdin.input_reply(Some(&request_b), "for B"));
 
     assert_eq!(recv_value(&reply_b_rx), "for B");
     assert_no_reply(&reply_b_rx);
+}
+
+/// An interrupt that comes before the socket thread has sent the request
+/// still ends the wait. The marker for that request, when it comes late,
+/// does not open the next request's wait to messages received before it.
+#[test]
+fn test_stdin_interrupt_before_request_was_sent() {
+    let stdin = StdinHarness::start();
+
+    let (request_a, reply_a_rx) = stdin.request_comm();
+    stdin.interrupt();
+    assert!(matches!(
+        reply_a_rx.recv_timeout(TIMEOUT).unwrap(),
+        StdInRpcReply::Interrupt
+    ));
+
+    let (request_b, reply_b_rx) = stdin.request_input();
+    stdin.request_sent(&request_a);
+    stdin.receive(stdin.input_reply(None, "stale"));
+    stdin.request_sent(&request_b);
+    stdin.receive(stdin.input_reply(None, "fresh"));
+
+    assert_eq!(recv_value(&reply_b_rx), "fresh");
+    assert_no_reply(&reply_b_rx);
+}
+
+/// A disconnected interrupt channel stops StdIn even before the socket
+/// thread has sent the request
+#[test]
+fn test_stdin_stops_before_request_was_sent() {
+    let mut stdin = StdinHarness::start();
+
+    let (_, _reply_rx) = stdin.request_comm();
+    stdin.drop_interrupt_channel();
+    stdin.assert_stopped();
 }
 
 /// Drives `Stdin::listen()` with plain channels, playing the socket thread
@@ -206,7 +245,8 @@ struct StdinHarness {
     inbound_tx: Sender<StdInInbound>,
     outbound_rx: Receiver<OutboundMessage>,
     request_tx: Sender<StdInRequest>,
-    _interrupt_tx: Sender<bool>,
+    interrupt_tx: Option<Sender<bool>>,
+    stopped_rx: Receiver<()>,
 }
 
 impl StdinHarness {
@@ -218,14 +258,19 @@ impl StdinHarness {
         let (interrupt_tx, interrupt_rx) = bounded(1);
 
         let stdin = Stdin::new(inbound_rx, outbound_tx, session.clone());
-        std::thread::spawn(move || stdin.listen(request_rx, interrupt_rx));
+        let (stopped_tx, stopped_rx) = bounded(1);
+        std::thread::spawn(move || {
+            stdin.listen(request_rx, interrupt_rx);
+            stopped_tx.send(()).unwrap();
+        });
 
         Self {
             session,
             inbound_tx,
             outbound_rx,
             request_tx,
-            _interrupt_tx: interrupt_tx,
+            interrupt_tx: Some(interrupt_tx),
+            stopped_rx,
         }
     }
 
@@ -233,18 +278,9 @@ impl StdinHarness {
     /// `input_request` it sends and the request's reply channel
     fn request_input(&self) -> (JupyterHeader, Receiver<amalthea::Result<InputReply>>) {
         let (reply_tx, reply_rx) = bounded(1);
-        let originator = Originator {
-            zmq_identities: Vec::new(),
-            header: JupyterHeader::create(
-                String::from("execute_request"),
-                self.session.session_id.clone(),
-                self.session.username.clone(),
-            ),
-            metadata: json!({}),
-        };
         self.request_tx
             .send(StdInRequest::Input(ShellInputRequest {
-                originator,
+                originator: self.originator(),
                 request: InputRequest {
                     prompt: String::from("> "),
                     password: false,
@@ -260,9 +296,59 @@ impl StdinHarness {
         (request.header, reply_rx)
     }
 
-    /// The socket thread sent the request
-    fn request_sent(&self) {
-        self.inbound_tx.send(StdInInbound::RequestSent).unwrap();
+    /// The socket thread sent `request`
+    fn request_sent(&self, request: &JupyterHeader) {
+        let request_id = request.msg_id.clone();
+        self.inbound_tx
+            .send(StdInInbound::RequestSent(request_id))
+            .unwrap();
+    }
+
+    /// Hands a UI comm request to StdIn and returns the header of the
+    /// request it sends and the request's reply channel
+    fn request_comm(&self) -> (JupyterHeader, Receiver<StdInRpcReply>) {
+        let (reply_tx, reply_rx) = bounded(1);
+        self.request_tx
+            .send(StdInRequest::Comm(UiCommFrontendRequest {
+                originator: self.originator(),
+                reply_tx,
+                request: UiFrontendRequest::AskForPassword(AskForPasswordParams {
+                    prompt: String::from("Password: "),
+                }),
+            }))
+            .unwrap();
+
+        let outbound = self.outbound_rx.recv_timeout(TIMEOUT).unwrap();
+        let OutboundMessage::StdIn(Message::CommRequest(request)) = outbound else {
+            panic!("Expected a comm request");
+        };
+        (request.header, reply_rx)
+    }
+
+    fn interrupt(&self) {
+        self.interrupt_tx.as_ref().unwrap().send(true).unwrap();
+    }
+
+    /// Disconnects the interrupt channel, which signals shutdown
+    fn drop_interrupt_channel(&mut self) {
+        self.interrupt_tx = None;
+    }
+
+    #[track_caller]
+    fn assert_stopped(&self) {
+        assert!(self.stopped_rx.recv_timeout(TIMEOUT).is_ok());
+    }
+
+    fn originator(&self) -> Originator {
+        Originator {
+            zmq_identities: Vec::new(),
+            header: JupyterHeader::create(
+                String::from("execute_request"),
+                self.session.session_id.clone(),
+                self.session.username.clone(),
+            ),
+            metadata: json!({}),
+        }
     }
 
     /// The socket thread received `message`

@@ -37,11 +37,11 @@ pub enum StdInInbound {
     /// A message received from the frontend
     Message(crate::Result<Message>),
 
-    /// The request handed to the socket thread has been sent to the frontend.
-    /// The socket thread forwards every message it received before sending
-    /// the request ahead of this marker, so a message that comes before it
-    /// can't be a reply to that request.
-    RequestSent,
+    /// The request with this `msg_id` has been sent to the frontend. The
+    /// socket thread forwards every message it received before sending the
+    /// request ahead of this marker, so a message that comes before it can't
+    /// be a reply to that request.
+    RequestSent(String),
 }
 
 enum StdInReplySender {
@@ -83,10 +83,11 @@ impl Stdin {
     /// 1. Wait for a request from the backend (an `input_request` or a UI comm
     ///    request for the frontend). Each request carries its own reply
     ///    channel.
-    /// 2. Send the request to the frontend and drop every message received
-    ///    before it was sent (up to `StdInInbound::RequestSent`). These answer
-    ///    earlier requests, for instance one that an interrupt ended.
-    /// 3. Wait for the reply to the request, or for an interrupt. A reply is
+    /// 2. Send the request to the frontend.
+    /// 3. Wait for the reply to the request, or for an interrupt. Messages
+    ///    received before the request was sent (those that come before its
+    ///    `StdInInbound::RequestSent`) answer earlier requests, for instance
+    ///    one that an interrupt ended, and are dropped. After it, a reply is
     ///    accepted only if it has the kind of the request and its parent
     ///    header names the request. Other replies are dropped and the wait
     ///    goes on.
@@ -165,45 +166,26 @@ impl Stdin {
             }
             log::trace!("Sent input request to frontend, waiting for input reply...");
 
-            if !self.drop_until_request_sent() {
-                return;
-            }
-
             if !self.forward_reply(&request_id, reply_tx, &interrupt_rx) {
                 return;
             }
         }
     }
 
-    /// Drops the messages the socket thread received before it sent the
-    /// request. They answer earlier requests that are no longer waiting.
-    /// Returns `false` if the socket thread disconnected, which signals
-    /// shutdown.
-    fn drop_until_request_sent(&self) -> bool {
-        loop {
-            match self.inbound_rx.recv() {
-                Ok(StdInInbound::RequestSent) => return true,
-                Ok(StdInInbound::Message(Ok(message))) => log_dropped(&message, None),
-                Ok(StdInInbound::Message(Err(_))) => {
-                    log::warn!("Dropping a StdIn message that could not be read")
-                },
-                Err(err) => {
-                    log::trace!("StdIn shutting down: inbound socket disconnected: {err:?}");
-                    return false;
-                },
-            }
-        }
-    }
-
     /// Waits for the frontend's reply to the request `request_id` and sends
-    /// it on `reply_tx`. Replies to any other request are dropped. Returns
-    /// `false` if a channel disconnected, which signals shutdown.
+    /// it on `reply_tx`. Messages received before the request was sent, and
+    /// replies to any other request, are dropped. Returns `false` if a
+    /// channel disconnected, which signals shutdown.
     fn forward_reply(
         &self,
         request_id: &str,
         reply_tx: StdInReplySender,
         interrupt_rx: &Receiver<bool>,
     ) -> bool {
+        // Whether the socket thread has sent the request. Until then,
+        // messages come from before the request and answer earlier ones.
+        let mut request_sent = false;
+
         loop {
             // Wait for the frontend's reply message from the ZeroMQ socket.
             let inbound = select! {
@@ -218,7 +200,8 @@ impl Stdin {
                 // signaled. We're no longer waiting for an `input_reply`
                 // but for an `input_request`. A reply to the interrupted
                 // request that arrives later is dropped by its parent
-                // header, or before the next request is sent.
+                // header, or because it comes before the next request's
+                // `RequestSent`.
                 recv(interrupt_rx) -> msg => {
                     if let Err(err) = msg {
                         log::trace!("StdIn shutting down: interrupt channel disconnected: {err:?}");
@@ -242,11 +225,21 @@ impl Stdin {
 
             let message = match inbound {
                 StdInInbound::Message(message) => message,
-                StdInInbound::RequestSent => {
-                    log::warn!("Unexpected `RequestSent` on StdIn while waiting for a reply");
+                StdInInbound::RequestSent(sent_id) => {
+                    // A marker for an earlier request comes late when that
+                    // request was interrupted before it was sent
+                    request_sent = request_sent || sent_id == request_id;
                     continue;
                 },
             };
+
+            if !request_sent {
+                match message {
+                    Ok(message) => log_dropped(&message, Some(request_id)),
+                    Err(_) => log::warn!("Dropping a StdIn message that could not be read"),
+                }
+                continue;
+            }
 
             // Only input and comm RPC replies to the waiting request are
             // expected on this socket
