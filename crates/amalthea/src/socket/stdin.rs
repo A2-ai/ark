@@ -63,7 +63,14 @@ impl Stdin {
 
     /// Listens for messages on the stdin socket. This follows a simple loop:
     ///
-    /// 1. Wait for
+    /// 1. Wait for a request from the backend (an `input_request` or a UI comm
+    ///    request for the frontend).
+    /// 2. Drop the replies queued on the socket, which answer requests that
+    ///    are no longer waiting.
+    /// 3. Send the request to the frontend and wait for the reply to it, or
+    ///    for an interrupt. A reply is accepted only if it has the kind of
+    ///    the request and its parent header names the request. Other replies
+    ///    are dropped and the wait goes on.
     pub fn listen(
         &self,
         stdin_request_rx: Receiver<StdInRequest>,
@@ -108,23 +115,39 @@ impl Stdin {
                 };
             }
 
-            let (request, reply_tx) = match req {
+            // Anything that arrived while no request was waiting answers an
+            // earlier request, for instance one that an interrupt ended. It
+            // must not be taken as the reply to the request we're about to
+            // send.
+            self.drop_queued_replies();
+
+            let (request, request_id, reply_tx) = match req {
                 StdInRequest::Input(req) => {
-                    let req = Message::InputRequest(JupyterMessage::create_with_identity(
+                    let req = JupyterMessage::create_with_identity(
                         req.originator,
                         req.request,
                         &self.session,
-                    ));
-                    (req, StdInReplySender::Input(stdin_reply_tx.clone()))
+                    );
+                    let request_id = req.header.msg_id.clone();
+                    (
+                        Message::InputRequest(req),
+                        request_id,
+                        StdInReplySender::Input(stdin_reply_tx.clone()),
+                    )
                 },
                 StdInRequest::Comm(comm_req) => {
                     // This is a request to the frontend
-                    let req = Message::CommRequest(JupyterMessage::create_with_identity(
+                    let req = JupyterMessage::create_with_identity(
                         comm_req.originator,
                         comm_req.request,
                         &self.session,
-                    ));
-                    (req, StdInReplySender::Comm(comm_req.reply_tx))
+                    );
+                    let request_id = req.header.msg_id.clone();
+                    (
+                        Message::CommRequest(req),
+                        request_id,
+                        StdInReplySender::Comm(comm_req.reply_tx),
+                    )
                 },
             };
 
@@ -134,22 +157,40 @@ impl Stdin {
             }
             log::trace!("Sent input request to frontend, waiting for input reply...");
 
+            if !self.forward_reply(&request_id, reply_tx, &interrupt_rx) {
+                return;
+            }
+        }
+    }
+
+    /// Waits for the frontend's reply to the request `request_id` and sends
+    /// it on `reply_tx`. Replies to any other request are dropped. Returns
+    /// `false` if a channel disconnected, which signals shutdown.
+    fn forward_reply(
+        &self,
+        request_id: &str,
+        reply_tx: StdInReplySender,
+        interrupt_rx: &Receiver<bool>,
+    ) -> bool {
+        loop {
             // Wait for the frontend's reply message from the ZeroMQ socket.
             let message = select! {
                 recv(self.inbound_rx) -> msg => match msg {
                     Ok(m) => m,
                     Err(err) => {
                         log::trace!("StdIn shutting down: inbound socket disconnected: {err:?}");
-                        return;
+                        return false;
                     }
                 },
                 // Cancel current iteration if an interrupt is
                 // signaled. We're no longer waiting for an `input_reply`
-                // but for an `input_request`.
+                // but for an `input_request`. A reply to the interrupted
+                // request that arrives later is dropped before the next
+                // request is sent, or by its parent header.
                 recv(interrupt_rx) -> msg => {
                     if let Err(err) = msg {
                         log::trace!("StdIn shutting down: interrupt channel disconnected: {err:?}");
-                        return;
+                        return false;
                     }
                     log::trace!("Received interrupt signal in StdIn");
 
@@ -163,33 +204,16 @@ impl Stdin {
                         },
                     }
 
-                    continue;
+                    return true;
                 }
             };
 
             log::trace!("Received reply from front-end: {message:?}");
 
-            // Only input and comm RPC replies are expected on this socket
-            match message {
-                Ok(ref message) => match message {
-                    Message::InputReply(ref reply) => {
-                        if let StdInReplySender::Input(tx) = reply_tx {
-                            tx.send(Ok(reply.content.clone())).unwrap();
-                            continue;
-                        }
-                    },
-                    Message::CommReply(ref reply) => {
-                        if let StdInReplySender::Comm(tx) = reply_tx {
-                            let resp = StdInRpcReply::Reply(reply.content.clone());
-                            tx.send(resp).unwrap();
-                            continue;
-                        }
-                    },
-                    _ => {
-                        log::warn!("Unexpected message type {message:?} on StdIn",);
-                        continue;
-                    },
-                },
+            // Only input and comm RPC replies to the waiting request are
+            // expected on this socket
+            let message = match message {
+                Ok(message) => message,
                 Err(err) => {
                     // Might be an unserialisation error. Propagate the error to R.
                     match reply_tx {
@@ -208,11 +232,64 @@ impl Stdin {
                             tx.send(resp).unwrap();
                         },
                     }
-                    continue;
+                    return true;
                 },
             };
 
-            log::warn!("Received unexpected message on stdin socket: {message:?}");
+            match (message, &reply_tx) {
+                (Message::InputReply(reply), StdInReplySender::Input(tx))
+                    if is_reply_to(&reply, request_id) =>
+                {
+                    tx.send(Ok(reply.content)).unwrap();
+                    return true;
+                },
+                (Message::CommReply(reply), StdInReplySender::Comm(tx))
+                    if is_reply_to(&reply, request_id) =>
+                {
+                    tx.send(StdInRpcReply::Reply(reply.content)).unwrap();
+                    return true;
+                },
+                (message, _) => log_dropped(&message, Some(request_id)),
+            }
         }
     }
+
+    /// Drops the messages queued on the socket while no request is waiting.
+    fn drop_queued_replies(&self) {
+        while let Ok(message) = self.inbound_rx.try_recv() {
+            match message {
+                Ok(message) => log_dropped(&message, None),
+                Err(_) => log::warn!("Dropping a StdIn message that could not be read"),
+            }
+        }
+    }
+}
+
+/// Whether `reply` answers the request `request_id`, according to its parent
+/// header. A reply without a parent header can't be matched to a request; it
+/// is taken as the reply to the request now waiting, so frontends that don't
+/// set the parent header keep working.
+fn is_reply_to<T>(reply: &JupyterMessage<T>, request_id: &str) -> bool {
+    reply
+        .parent_header
+        .as_ref()
+        .is_none_or(|parent| parent.msg_id == request_id)
+}
+
+/// Logs a dropped StdIn message with its ids and type, never its content.
+fn log_dropped(message: &Message, waiting_for: Option<&str>) {
+    let (header, parent) = match message {
+        Message::InputReply(reply) => (&reply.header, &reply.parent_header),
+        Message::CommReply(reply) => (&reply.header, &reply.parent_header),
+        _ => {
+            log::warn!("Dropping an unexpected message type on StdIn");
+            return;
+        },
+    };
+    let msg_type = &header.msg_type;
+    let msg_id = &header.msg_id;
+    let parent_id = parent.as_ref().map(|parent| parent.msg_id.as_str());
+    log::warn!(
+        "Dropping `{msg_type}` {msg_id} on StdIn: parent {parent_id:?}, waiting for {waiting_for:?}"
+    );
 }

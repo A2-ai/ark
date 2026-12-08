@@ -8,6 +8,7 @@
 mod control;
 mod dummy_frontend;
 mod shell;
+mod stdin;
 
 use amalthea::comm::comm_channel::CommMsg;
 use amalthea::comm::event::CommEvent;

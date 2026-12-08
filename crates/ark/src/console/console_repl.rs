@@ -2320,6 +2320,13 @@ impl Console {
         // before all of the IOPub messages have been processed by the frontend.
         std::thread::sleep(std::time::Duration::from_millis(100));
 
+        // A reply still queued here answers an earlier input request that
+        // was given up, e.g. a reply that arrived as that request was
+        // interrupted. Drop it so it isn't taken as the reply to this one.
+        while self.stdin_reply_rx.try_recv().is_ok() {
+            log::warn!("Dropping a queued input reply to an earlier input request");
+        }
+
         unwrap!(
             self.stdin_request_tx
             .send(StdInRequest::Input(ShellInputRequest {

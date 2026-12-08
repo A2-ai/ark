@@ -1,5 +1,6 @@
 use amalthea::fixtures::dummy_frontend::ExecuteRequestOptions;
 use ark_test::DummyArkFrontend;
+use ark_test::IopubExpectation;
 
 #[test]
 fn test_stdin_basic_prompt() {
@@ -245,4 +246,54 @@ fn test_r_task_does_not_run_at_input_request_prompt() {
         .recv_timeout(std::time::Duration::from_secs(5))
         .expect("`r_task()` should run once R returns to a top-level prompt");
     assert_eq!(value, 42);
+}
+
+/// A reply to a `readline()` prompt that was interrupted is not taken as the
+/// reply to the next prompt.
+#[test]
+fn test_stdin_reply_to_interrupted_prompt_is_dropped() {
+    let frontend = DummyArkFrontend::lock();
+
+    let options = ExecuteRequestOptions {
+        allow_stdin: true,
+        ..Default::default()
+    };
+    frontend.send_execute_request("readline('first>')", options);
+    frontend.recv_iopub_busy();
+    frontend.recv_iopub_execute_input();
+
+    let (interrupted, prompt) = frontend.recv_stdin_input_request_with_header();
+    assert_eq!(prompt, String::from("first>"));
+
+    frontend.send_interrupt_request();
+    frontend.recv_control_interrupt_reply();
+
+    // R prints a newline on interrupt
+    frontend.assert_stream_stderr_contains("\n");
+
+    frontend.recv_iopub_interleaved(&[
+        &[IopubExpectation::BusyControl, IopubExpectation::IdleControl],
+        &[IopubExpectation::IdleShell],
+    ]);
+    frontend.recv_shell_execute_reply();
+
+    // The frontend answers the prompt it showed, after the interrupt
+    frontend.send_stdin_input_reply_to(&interrupted, String::from("stale"));
+
+    let options = ExecuteRequestOptions {
+        allow_stdin: true,
+        ..Default::default()
+    };
+    frontend.send_execute_request("readline('second>')", options);
+    frontend.recv_iopub_busy();
+    let input = frontend.recv_iopub_execute_input();
+
+    let (request, prompt) = frontend.recv_stdin_input_request_with_header();
+    assert_eq!(prompt, String::from("second>"));
+    frontend.send_stdin_input_reply_to(&request, String::from("fresh"));
+
+    assert_eq!(frontend.recv_iopub_execute_result(), "[1] \"fresh\"");
+    frontend.recv_iopub_idle();
+
+    assert_eq!(frontend.recv_shell_execute_reply(), input.execution_count);
 }

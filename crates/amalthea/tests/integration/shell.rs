@@ -7,8 +7,11 @@
 
 use std::thread;
 
+use amalthea::comm::base_comm::JsonRpcReply;
 use amalthea::comm::comm_channel::Comm;
 use amalthea::comm::comm_channel::CommMsg;
+use amalthea::comm::ui_comm::AskForPasswordParams;
+use amalthea::comm::ui_comm::UiFrontendRequest;
 use amalthea::language::shell_handler::ShellHandler;
 use amalthea::socket::comm::CommSocket;
 use amalthea::socket::iopub::IOPubMessage;
@@ -26,6 +29,8 @@ use amalthea::wire::history_request::HistoryRequest;
 use amalthea::wire::input_reply::InputReply;
 use amalthea::wire::input_request::InputRequest;
 use amalthea::wire::input_request::ShellInputRequest;
+use amalthea::wire::input_request::StdInRpcReply;
+use amalthea::wire::input_request::UiCommFrontendRequest;
 use amalthea::wire::inspect_reply::InspectReply;
 use amalthea::wire::inspect_request::InspectRequest;
 use amalthea::wire::is_complete_reply::IsComplete;
@@ -40,8 +45,10 @@ use amalthea::wire::stream::Stream;
 use amalthea::wire::stream::StreamOutput;
 use anyhow::anyhow;
 use async_trait::async_trait;
+use crossbeam::channel::bounded;
 use crossbeam::channel::Receiver;
 use crossbeam::channel::Sender;
+use crossbeam::select;
 use log::warn;
 use serde_json::json;
 
@@ -49,6 +56,7 @@ pub struct Shell {
     iopub: Sender<IOPubMessage>,
     stdin_request_tx: Sender<StdInRequest>,
     stdin_reply_rx: Receiver<amalthea::Result<InputReply>>,
+    interrupt_rx: Receiver<()>,
     execution_count: u32,
 }
 
@@ -58,11 +66,13 @@ impl Shell {
         iopub: Sender<IOPubMessage>,
         stdin_request_tx: Sender<StdInRequest>,
         stdin_reply_rx: Receiver<amalthea::Result<InputReply>>,
+        interrupt_rx: Receiver<()>,
     ) -> Self {
         Self {
             iopub,
             stdin_request_tx,
             stdin_reply_rx,
+            interrupt_rx,
             execution_count: 0,
         }
     }
@@ -81,6 +91,33 @@ impl Shell {
         {
             warn!("Could not prompt for input: {}", err);
         }
+    }
+
+    // Simulates a UI comm request for a password, carried on StdIn
+    fn prompt_for_password(&self, originator: Originator) -> Receiver<StdInRpcReply> {
+        let (reply_tx, reply_rx) = bounded(1);
+        if let Err(err) = self
+            .stdin_request_tx
+            .send(StdInRequest::Comm(UiCommFrontendRequest {
+                originator,
+                reply_tx,
+                request: UiFrontendRequest::AskForPassword(AskForPasswordParams {
+                    prompt: String::from("Password: "),
+                }),
+            }))
+        {
+            warn!("Could not prompt for password: {}", err);
+        }
+        reply_rx
+    }
+
+    fn echo(&self, text: String) {
+        self.iopub
+            .send(IOPubMessage::Stream(StreamOutput {
+                name: Stream::Stdout,
+                text,
+            }))
+            .unwrap();
     }
 
     fn execute(
@@ -140,18 +177,36 @@ impl Shell {
         //
         // Create an artificial prompt for input
         if req.code == "prompt" {
-            self.prompt_for_input(originator);
+            // Forget interrupts that arrived while no prompt was waiting
+            while self.interrupt_rx.try_recv().is_ok() {}
 
-            // Block for the reply
-            let reply = self.stdin_reply_rx.recv().unwrap();
+            self.prompt_for_input(originator.clone());
+
+            // Block for the reply or an interrupt
+            let text = select! {
+                recv(self.stdin_reply_rx) -> reply => reply.unwrap().unwrap().value,
+                recv(self.interrupt_rx) -> _ => String::from("<interrupted>"),
+            };
 
             // Echo the reply
-            self.iopub
-                .send(IOPubMessage::Stream(StreamOutput {
-                    name: Stream::Stdout,
-                    text: reply.unwrap().value,
-                }))
-                .unwrap();
+            self.echo(text);
+        }
+
+        // Keyword: "password"
+        //
+        // Create an artificial UI comm request for a password
+        if req.code == "password" {
+            let reply_rx = self.prompt_for_password(originator);
+
+            // Block for the reply. On interrupt, StdIn sends `Interrupt`.
+            let text = match reply_rx.recv().unwrap() {
+                StdInRpcReply::Reply(JsonRpcReply::Result(reply)) => reply.result.to_string(),
+                StdInRpcReply::Reply(JsonRpcReply::Error(reply)) => reply.error.message,
+                StdInRpcReply::Interrupt => String::from("<interrupted>"),
+            };
+
+            // Echo the reply
+            self.echo(text);
         }
 
         // For this toy echo language, generate a result that's just the input
