@@ -14,6 +14,7 @@ use amalthea::comm::variables_comm::Variable;
 use amalthea::comm::variables_comm::VariableKind;
 use anyhow::anyhow;
 use harp::call::RArgument;
+use harp::environment::r_ns_env;
 use harp::environment::Binding;
 use harp::environment::BindingValue;
 use harp::environment::Environment;
@@ -2027,10 +2028,28 @@ fn s7_property_specs(x: SEXP) -> Option<RObject> {
 /// Where the instance keeps its class is internal to S7: before S7 1.0 it is
 /// the `S7_class` attribute, from S7 1.0 on the `_S7_class` attribute, which
 /// may hold a reference that S7 resolves to the class. `S7_class()` reads
-/// both, and only reads attributes, so it runs no user code.
+/// both, and only reads attributes, so it runs no user code. Resolving the
+/// reference reads a variable S7 assigned in it, so it loads no package.
+///
+/// If S7 isn't loaded, the class is read from the attributes only, which
+/// finds the class of objects made before S7 1.0. A reference is not
+/// resolved, so other objects are shown without properties.
 fn s7_class(x: SEXP) -> Option<RObject> {
-    let class = RFunction::new("S7", "S7_class").add(x).call().log_err()?;
+    let class = if s7_is_loaded() {
+        RFunction::new("S7", "S7_class").add(x).call().log_err()?
+    } else {
+        let object = RObject::view(x);
+        object
+            .get_attribute("_S7_class")
+            .or_else(|| object.get_attribute("S7_class"))?
+    };
     r_inherits(class.sexp, "S7_class").then_some(class)
+}
+
+/// Whether the S7 namespace is loaded. S7's functions are only called then,
+/// because calling them would otherwise load S7 and run its load hooks.
+fn s7_is_loaded() -> bool {
+    r_ns_env("S7").is_ok()
 }
 
 /// Attributes S7 uses to link an instance to its class: `S7_class` before
@@ -2044,15 +2063,20 @@ fn s7_property_is_dynamic(spec: &RObject) -> bool {
 
 /// Reads the value of a static property with `S7::prop()`. How S7 stores a
 /// value is internal to S7 and changed in S7 1.0 (see
-/// `s7_property_storage_name()`), so we don't read the attribute ourselves.
+/// `s7_property_storage_name()`), so we don't read the attribute ourselves
+/// when S7 is loaded. If it isn't, the attribute is read directly.
 /// Must not be called for dynamic properties, whose getter `prop()` would run.
 fn s7_property_value(x: SEXP, name: &str) -> RObject {
-    RFunction::new("S7", "prop")
-        .add(x)
-        .add(name)
-        .call()
-        .log_err()
-        .unwrap_or_else(|| RObject::from(r_null()))
+    let value = if s7_is_loaded() {
+        RFunction::new("S7", "prop")
+            .add(x)
+            .add(name)
+            .call()
+            .log_err()
+    } else {
+        RObject::view(x).get_attribute(&s7_property_storage_name(name))
+    };
+    value.unwrap_or_else(|| RObject::from(r_null()))
 }
 
 /// The attribute in which S7 stores a property. From S7 1.0 on, a property
@@ -2949,6 +2973,65 @@ mod tests {
                 .map(|field| field.display_name.as_str())
                 .collect();
             assert_eq!(names, vec!["a", "b"]);
+
+            // The data keeps exactly its own attributes, the names. The stored
+            // `names` and `comment` properties are removed.
+            let x = harp::parse_eval0("x", env.clone()).unwrap();
+            let data = s7_data(x.sexp).unwrap();
+            let attributes = RFunction::new("base", "attributes")
+                .add(data)
+                .call()
+                .unwrap();
+            let expected = harp::parse_eval_global(r#"list(names = c("a", "b"))"#).unwrap();
+            let identical: bool = RFunction::new("base", "identical")
+                .add(attributes)
+                .add(expected)
+                .call()
+                .unwrap()
+                .try_into()
+                .unwrap();
+            assert!(identical);
+        })
+    }
+
+    #[test]
+    fn test_s7_inspection_does_not_load_s7() {
+        r_task(|| {
+            if !package_is_installed("S7") {
+                return;
+            }
+
+            let env = harp::parse_eval_global("new.env()").unwrap();
+
+            harp::parse_eval0(
+                r#"
+                Tagged <- S7::new_class("Tagged", parent = S7::class_list, properties = list(
+                    tag = S7::class_character
+                ))
+                x <- Tagged(list(a = 1, b = 2), tag = "abc")
+                unloadNamespace("S7")
+            "#,
+                env.clone(),
+            )
+            .unwrap();
+
+            let is_loaded = || -> bool {
+                harp::parse_eval_global("isNamespaceLoaded('S7')")
+                    .unwrap()
+                    .try_into()
+                    .unwrap()
+            };
+            assert!(!is_loaded());
+
+            // Listing and expanding the object doesn't load S7
+            let vars = PositronVariable::inspect(env.clone(), &[]).unwrap();
+            assert!(vars.iter().any(|var| var.display_name == "x"));
+            let path = vec![String::from("x")];
+            let fields = PositronVariable::inspect(env.clone(), &path).unwrap();
+            assert_eq!(fields[0].display_name, ".data");
+            let path = vec![String::from("x"), fields[0].access_key.clone()];
+            PositronVariable::inspect(env.clone(), &path).unwrap();
+            assert!(!is_loaded());
         })
     }
 
