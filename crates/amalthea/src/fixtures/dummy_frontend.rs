@@ -19,7 +19,6 @@ use crate::wire::execute_input::ExecuteInput;
 use crate::wire::execute_request::ExecuteRequest;
 use crate::wire::execute_request::ExecuteRequestPositron;
 use crate::wire::handshake_reply::HandshakeReply;
-use crate::wire::header::JupyterHeader;
 use crate::wire::input_reply::InputReply;
 use crate::wire::interrupt_request::InterruptRequest;
 use crate::wire::jupyter_message::JupyterMessage;
@@ -307,13 +306,6 @@ impl DummyFrontend {
     /// Sends a Jupyter message on the Stdin socket
     pub fn send_stdin<T: ProtocolMessage>(&self, msg: T) {
         Self::send(&self.stdin_socket, &self.session, msg);
-    }
-
-    /// Sends a Jupyter message on the Stdin socket as the reply to the
-    /// request whose header is `parent`
-    pub fn send_stdin_reply_to<T: ProtocolMessage>(&self, parent: &JupyterHeader, msg: T) {
-        let message = JupyterMessage::create(msg, Some(parent.clone()), &self.session);
-        message.send(&self.stdin_socket).unwrap();
     }
 
     fn send<T: ProtocolMessage>(socket: &Socket, session: &Session, msg: T) -> String {
@@ -634,29 +626,10 @@ impl DummyFrontend {
         })
     }
 
-    /// Receive from Stdin and assert `InputRequest` message.
-    /// Returns the request's header, to reply to it, and the `prompt`.
-    #[track_caller]
-    pub fn recv_stdin_input_request_with_header(&self) -> (JupyterHeader, String) {
-        let msg = self.recv_stdin();
-
-        assert_matches!(msg, Message::InputRequest(data) => {
-            (data.header, data.content.prompt)
-        })
-    }
-
-    /// Send back an `InputReply` to an `InputRequest` over Stdin, without a
-    /// parent header
+    /// Send back an `InputReply` to an `InputRequest` over Stdin
     #[track_caller]
     pub fn send_stdin_input_reply(&self, value: String) {
         self.send_stdin(InputReply { value })
-    }
-
-    /// Send back an `InputReply` over Stdin as the reply to the
-    /// `InputRequest` whose header is `parent`
-    #[track_caller]
-    pub fn send_stdin_input_reply_to(&self, parent: &JupyterHeader, value: String) {
-        self.send_stdin_reply_to(parent, InputReply { value })
     }
 
     /// Receives a (raw) message from the heartbeat socket

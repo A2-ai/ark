@@ -18,6 +18,7 @@ use amalthea::socket::iopub::IOPubMessage;
 use amalthea::socket::stdin::StdInRequest;
 use bus::Bus;
 use crossbeam::channel::bounded;
+use crossbeam::channel::unbounded;
 
 use crate::console::ConsoleNotification;
 use crate::console::SessionMode;
@@ -125,6 +126,8 @@ pub fn start_kernel(
         false => amalthea::kernel::StreamBehavior::None,
     };
 
+    let (stdin_reply_tx, stdin_reply_rx) = unbounded();
+
     // Create the list of server handlers that Ark supports. Amalthea handles
     // the handshake part on startup.
     let mut server_handlers: HashMap<String, Arc<Mutex<dyn ServerHandler>>> = HashMap::new();
@@ -145,6 +148,7 @@ pub fn start_kernel(
             iopub_rx,
             comm_event_rx,
             stdin_request_rx,
+            stdin_reply_tx,
         },
         stream_behavior,
     );
@@ -166,6 +170,7 @@ pub fn start_kernel(
         comm_event_tx,
         r_request_rx,
         stdin_request_tx,
+        stdin_reply_rx,
         iopub_tx,
         kernel_init_tx,
         kernel_request_rx,

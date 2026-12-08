@@ -50,7 +50,6 @@ use amalthea::wire::execute_reply::ExecuteReply;
 use amalthea::wire::execute_request::CodeLocation;
 use amalthea::wire::execute_request::ExecuteRequest;
 use amalthea::wire::execute_result::ExecuteResult;
-use amalthea::wire::header::JupyterHeader;
 use amalthea::wire::input_reply::InputReply;
 use amalthea::wire::input_request::InputRequest;
 use amalthea::wire::input_request::ShellInputRequest;
@@ -216,6 +215,9 @@ pub struct Console {
     /// Input requests to the frontend. Processed from `ReadConsole()`
     /// calls triggered by e.g. `readline()`.
     stdin_request_tx: Sender<StdInRequest>,
+
+    /// Input replies from the frontend. Waited on in `ReadConsole()` after a request.
+    stdin_reply_rx: Receiver<amalthea::Result<InputReply>>,
 
     /// IOPub channel for broadcasting outputs
     iopub_tx: Sender<IOPubMessage>,

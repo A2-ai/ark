@@ -63,14 +63,14 @@ impl DummyAmaltheaFrontend {
         let (comm_event_tx, comm_event_rx) = bounded::<CommEvent>(10);
 
         let (stdin_request_tx, stdin_request_rx) = bounded::<StdInRequest>(1);
-        let (interrupt_tx, interrupt_rx) = unbounded();
+        let (stdin_reply_tx, stdin_reply_rx) = unbounded();
 
         let shell = Box::new(shell::Shell::new(
             iopub_tx.clone(),
             stdin_request_tx,
-            interrupt_rx,
+            stdin_reply_rx,
         ));
-        let control = Box::new(control::Control { interrupt_tx });
+        let control = Box::new(control::Control {});
 
         // Initialize logging
         env_logger::init();
@@ -95,6 +95,7 @@ impl DummyAmaltheaFrontend {
                         iopub_rx,
                         comm_event_rx,
                         stdin_request_rx,
+                        stdin_reply_tx,
                     },
                     StreamBehavior::None,
                 ) {

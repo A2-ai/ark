@@ -8,7 +8,6 @@
 mod control;
 mod dummy_frontend;
 mod shell;
-mod stdin;
 
 use amalthea::comm::comm_channel::CommMsg;
 use amalthea::comm::event::CommEvent;
@@ -19,7 +18,6 @@ use amalthea::wire::comm_info_reply::CommInfoTargetName;
 use amalthea::wire::comm_info_request::CommInfoRequest;
 use amalthea::wire::comm_msg::CommWireMsg;
 use amalthea::wire::comm_open::CommOpen;
-use amalthea::wire::header::JupyterHeader;
 use amalthea::wire::jupyter_message::Message;
 use amalthea::wire::jupyter_message::Status;
 use amalthea::wire::kernel_info_request::KernelInfoRequest;
@@ -333,69 +331,6 @@ fn test_amalthea_comm_open_from_kernel() {
     test_comm.outgoing_tx.send(CommMsg::Close).unwrap();
 
     // Ensure that the frontend is notified
-    assert_matches!(frontend.recv_iopub(), Message::CommClose(msg) => {
-        assert_eq!(msg.content.comm_id, test_comm_id);
-    });
-}
-
-#[test]
-fn test_amalthea_comm_data_parent_header() {
-    let frontend = DummyAmaltheaFrontend::lock();
-
-    let test_comm_id = String::from("test_comm_id_5c1a0b");
-    let test_comm = CommSocket::new(
-        CommInitiator::BackEnd,
-        test_comm_id.clone(),
-        String::from("test_target"),
-        frontend.iopub_tx.clone(),
-    );
-
-    frontend
-        .comm_event_tx
-        .send(CommEvent::Opened(
-            test_comm.clone(),
-            serde_json::Value::Null,
-            None,
-        ))
-        .unwrap();
-
-    assert_matches!(frontend.recv_iopub(), Message::CommOpen(msg) => {
-        assert_eq!(msg.content.comm_id, test_comm_id);
-    });
-
-    // An event sent as `Data` has no parent
-    test_comm
-        .outgoing_tx
-        .send(CommMsg::Data(serde_json::json!({ "n": 1 })))
-        .unwrap();
-
-    assert_matches!(frontend.recv_iopub(), Message::CommMsg(msg) => {
-        assert_eq!(msg.content.comm_id, test_comm_id);
-        assert_eq!(msg.content.data, serde_json::json!({ "n": 1 }));
-        assert!(msg.parent_header.is_none());
-    });
-
-    // An event sent as `DataWithParent` names the given header as its parent
-    let parent_header = JupyterHeader::create(
-        String::from("execute_request"),
-        String::from("test_session"),
-        String::from("test_user"),
-    );
-    test_comm
-        .outgoing_tx
-        .send(CommMsg::DataWithParent {
-            parent_header: parent_header.clone(),
-            data: serde_json::json!({ "n": 2 }),
-        })
-        .unwrap();
-
-    assert_matches!(frontend.recv_iopub(), Message::CommMsg(msg) => {
-        assert_eq!(msg.content.comm_id, test_comm_id);
-        assert_eq!(msg.content.data, serde_json::json!({ "n": 2 }));
-        assert_eq!(msg.parent_header.unwrap().msg_id, parent_header.msg_id);
-    });
-
-    test_comm.outgoing_tx.send(CommMsg::Close).unwrap();
     assert_matches!(frontend.recv_iopub(), Message::CommClose(msg) => {
         assert_eq!(msg.content.comm_id, test_comm_id);
     });

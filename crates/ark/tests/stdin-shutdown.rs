@@ -33,11 +33,12 @@ fn spawn_listen() -> (
     let stdin = Stdin::new(inbound_rx, outbound_tx, session);
 
     let (stdin_request_tx, stdin_request_rx) = unbounded::<StdInRequest>();
+    let (stdin_reply_tx, _stdin_reply_rx) = unbounded();
     let (interrupt_tx, interrupt_rx) = bounded::<bool>(1);
 
     let (done_tx, done_rx) = bounded::<()>(1);
     thread::spawn(move || {
-        stdin.listen(stdin_request_rx, interrupt_rx);
+        stdin.listen(stdin_request_rx, stdin_reply_tx, interrupt_rx);
         let _ = done_tx.send(());
     });
 

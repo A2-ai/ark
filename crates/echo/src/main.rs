@@ -21,6 +21,7 @@ use amalthea::registration_file::RegistrationFile;
 use amalthea::socket::iopub::IOPubMessage;
 use amalthea::socket::stdin::StdInRequest;
 use crossbeam::channel::bounded;
+use crossbeam::channel::unbounded;
 
 use crate::control::Control;
 use crate::shell::Shell;
@@ -32,8 +33,13 @@ fn start_kernel(connection_file: ConnectionFile, registration_file: Option<Regis
 
     // Communication channel with StdIn
     let (stdin_request_tx, stdin_request_rx) = bounded::<StdInRequest>(1);
+    let (stdin_reply_tx, stdin_reply_rx) = unbounded();
 
-    let shell = Box::new(Shell::new(iopub_tx.clone(), stdin_request_tx));
+    let shell = Box::new(Shell::new(
+        iopub_tx.clone(),
+        stdin_request_tx,
+        stdin_reply_rx,
+    ));
     let control = Box::new(Control {});
 
     let server_handlers = HashMap::new();
@@ -55,6 +61,7 @@ fn start_kernel(connection_file: ConnectionFile, registration_file: Option<Regis
             iopub_rx,
             comm_event_rx,
             stdin_request_rx,
+            stdin_reply_tx,
         },
         StreamBehavior::None,
     ) {

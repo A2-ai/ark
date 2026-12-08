@@ -13,7 +13,6 @@ use amalthea::comm::base_comm::JsonRpcErrorCode;
 use amalthea::comm::comm_channel::CommMsg;
 use amalthea::comm::event::CommEvent;
 use amalthea::socket::comm::CommOutgoingTx;
-use amalthea::wire::header::JupyterHeader;
 use crossbeam::channel::Sender;
 use serde::de::DeserializeOwned;
 use serde::Serialize;
@@ -49,27 +48,13 @@ impl CommHandlerContext {
         self.closed.get()
     }
 
-    /// Send a serializable event, with no parent, on the outgoing channel.
+    /// Send a serializable event as `CommMsg::Data` on the outgoing channel.
     /// Serialization or send errors are logged and ignored.
     pub fn send_event<T: Serialize>(&self, event: &T) {
-        self.send_event_with_parent(event, None);
-    }
-
-    /// Send a serializable event on behalf of `parent`. The `comm_msg` names
-    /// `parent` as its parent header, or has none if `parent` is `None`.
-    /// Serialization or send errors are logged and ignored.
-    pub fn send_event_with_parent<T: Serialize>(&self, event: &T, parent: Option<JupyterHeader>) {
-        let Some(data) = serde_json::to_value(event).log_err() else {
+        let Some(json) = serde_json::to_value(event).log_err() else {
             return;
         };
-        let msg = match parent {
-            Some(parent_header) => CommMsg::DataWithParent {
-                parent_header,
-                data,
-            },
-            None => CommMsg::Data(data),
-        };
-        self.outgoing_tx.send(msg).log_err();
+        self.outgoing_tx.send(CommMsg::Data(json)).log_err();
     }
 }
 

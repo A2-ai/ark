@@ -210,20 +210,8 @@ enum ConsoleValue {
 }
 
 enum WaitFor {
-    InputReply(InputReplyChannel),
+    InputReply,
     ExecuteRequest,
-}
-
-/// The reply channel of one input request. Only the reply to that request is
-/// sent on it, so a reply to an earlier, abandoned request can't be taken as
-/// the reply to this one.
-struct InputReplyChannel {
-    reply_rx: Receiver<amalthea::Result<InputReply>>,
-
-    /// Kept so that the channel stays connected when StdIn gives up on the
-    /// request after an interrupt. `read_console()` detects the interrupt
-    /// independently.
-    _reply_tx: Sender<amalthea::Result<InputReply>>,
 }
 
 /// Represents the currently active execution request from the frontend. It
@@ -397,6 +385,7 @@ impl Console {
         comm_event_tx: Sender<CommEvent>,
         r_request_rx: Receiver<RRequest>,
         stdin_request_tx: Sender<StdInRequest>,
+        stdin_reply_rx: Receiver<amalthea::Result<InputReply>>,
         iopub_tx: Sender<IOPubMessage>,
         kernel_init_tx: Bus<KernelInfo>,
         kernel_request_rx: Receiver<KernelRequest>,
@@ -425,6 +414,7 @@ impl Console {
             comm_event_tx,
             r_request_rx,
             stdin_request_tx,
+            stdin_reply_rx,
             iopub_tx,
             kernel_request_rx,
             dap,
@@ -665,6 +655,7 @@ impl Console {
         comm_event_tx: Sender<CommEvent>,
         r_request_rx: Receiver<RRequest>,
         stdin_request_tx: Sender<StdInRequest>,
+        stdin_reply_rx: Receiver<amalthea::Result<InputReply>>,
         iopub_tx: Sender<IOPubMessage>,
         kernel_request_rx: Receiver<KernelRequest>,
         dap: Arc<Mutex<Dap>>,
@@ -677,6 +668,7 @@ impl Console {
             r_request_rx,
             comm_event_tx,
             stdin_request_tx,
+            stdin_reply_rx,
             iopub_tx,
             kernel_request_rx,
             active_request: None,
@@ -789,6 +781,7 @@ impl Console {
             let (comm_event_tx, _) = crossbeam::channel::unbounded();
             let (r_request_tx, r_request_rx) = crossbeam::channel::unbounded();
             let (stdin_request_tx, _) = crossbeam::channel::unbounded();
+            let (_, stdin_reply_rx) = crossbeam::channel::unbounded();
             let (iopub_tx, _) = crossbeam::channel::unbounded();
             let (_, kernel_request_rx) = crossbeam::channel::unbounded();
             let dap = Dap::new_shared(r_request_tx);
@@ -801,6 +794,7 @@ impl Console {
                 comm_event_tx,
                 r_request_rx,
                 stdin_request_tx,
+                stdin_reply_rx,
                 iopub_tx,
                 kernel_request_rx,
                 dap,
@@ -1108,10 +1102,7 @@ impl Console {
 
         // Cloning is necessary to avoid a double mutable borrow error
         let r_request_rx = self.r_request_rx.clone();
-        let stdin_reply_rx = match &wait_for {
-            WaitFor::InputReply(channel) => Some(channel.reply_rx.clone()),
-            WaitFor::ExecuteRequest => None,
-        };
+        let stdin_reply_rx = self.stdin_reply_rx.clone();
         let kernel_request_rx = self.kernel_request_rx.clone();
         let tasks_idle_rx = self.tasks_idle_rx.clone();
         let tasks_idle_any_rx = self.tasks_idle_any_rx.clone();
@@ -1136,7 +1127,10 @@ impl Console {
         // Quit command to terminate the debugging session. For simplicity we
         // listen for these requests unconditionally, including in Console sessions.
         let r_request_index = select.recv(&r_request_rx);
-        let stdin_reply_index = stdin_reply_rx.as_ref().map(|rx| select.recv(rx));
+        let stdin_reply_index = match wait_for {
+            WaitFor::ExecuteRequest => None,
+            WaitFor::InputReply => Some(select.recv(&stdin_reply_rx)),
+        };
 
         let kernel_request_index = select.recv(&kernel_request_rx);
         let activity_handlers_index = select.recv(&activity_handlers_rx);
@@ -1180,7 +1174,7 @@ impl Console {
             // actually fire the interrupt at that time b/c we have them disabled while
             // inside `run_event_loop()`, so it would end up swallowing the user interrupt
             // request.
-            if matches!(wait_for, WaitFor::InputReply(_)) && interrupts_pending() {
+            if matches!(wait_for, WaitFor::InputReply) && interrupts_pending() {
                 return ConsoleResult::Interrupt;
             }
 
@@ -1237,7 +1231,7 @@ impl Console {
                     // When debugging via StdIn in notebook mode, waiting for
                     // input at a browser prompt, the interrupt handler may send
                     // a Quit command to exit the browser cleanly.
-                    if matches!(wait_for, WaitFor::InputReply(_)) {
+                    if matches!(wait_for, WaitFor::InputReply) {
                         if let RRequest::DebugCommand(DebugRequest::Quit) = req {
                             let input = String::from("Q");
                             Self::on_console_input(buf, buflen, input).unwrap();
@@ -1254,10 +1248,7 @@ impl Console {
 
                 // We've got a reply for readline
                 i if Some(i) == stdin_reply_index => {
-                    let Some(stdin_reply_rx) = &stdin_reply_rx else {
-                        unreachable!();
-                    };
-                    let reply = oper.recv(stdin_reply_rx).unwrap();
+                    let reply = oper.recv(&stdin_reply_rx).unwrap();
                     return self.handle_input_reply(reply, buf, buflen);
                 },
 
@@ -1704,10 +1695,10 @@ impl Console {
         // Send request to frontend. We'll wait for an `input_reply`
         // from the frontend in the event loop in `read_console()`.
         // The active request remains active.
-        let channel = self.request_input(originator, String::from(&info.input_prompt));
+        self.request_input(originator, String::from(&info.input_prompt));
 
         // Run the event loop, waiting for stdin replies but not execute requests
-        self.run_event_loop(info, buf, buflen, WaitFor::InputReply(channel))
+        self.run_event_loop(info, buf, buflen, WaitFor::InputReply)
     }
 
     fn handle_pending_input(
@@ -2312,8 +2303,8 @@ impl Console {
     }
 
     /// Request input from frontend in case code like `readline()` is
-    /// waiting for input. Returns the channel the reply comes in on.
-    fn request_input(&self, originator: Originator, prompt: String) -> InputReplyChannel {
+    /// waiting for input
+    fn request_input(&self, originator: Originator, prompt: String) {
         // TODO: We really should not have to wait on IOPub to be cleared, but
         // if an IOPub `'stream'` message arrives on the frontend while an input
         // request is being handled, it currently breaks the Console. We should
@@ -2329,9 +2320,6 @@ impl Console {
         // before all of the IOPub messages have been processed by the frontend.
         std::thread::sleep(std::time::Duration::from_millis(100));
 
-        // Each input request gets its own reply channel
-        let (reply_tx, reply_rx) = bounded(1);
-
         unwrap!(
             self.stdin_request_tx
             .send(StdInRequest::Input(ShellInputRequest {
@@ -2340,15 +2328,9 @@ impl Console {
                     prompt,
                     password: false,
                 },
-                reply_tx: reply_tx.clone(),
             })),
             Err(err) => panic!("Could not send input request: {}", err)
-        );
-
-        InputReplyChannel {
-            reply_rx,
-            _reply_tx: reply_tx,
-        }
+        )
     }
 
     /// Check if we need to auto-step through injected code.

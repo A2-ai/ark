@@ -20,13 +20,11 @@ use amalthea::comm::variables_comm::VariablesFrontendEvent;
 use amalthea::fixtures::dummy_frontend::DummyConnection;
 use amalthea::fixtures::dummy_frontend::DummyFrontend;
 use amalthea::fixtures::dummy_frontend::ExecuteRequestOptions;
-use amalthea::wire::comm_msg::CommWireMsg;
 use amalthea::wire::comm_open::CommOpen;
 use amalthea::wire::execute_request::ExecuteRequestPositron;
 use amalthea::wire::execute_request::JupyterPositronLocation;
 use amalthea::wire::execute_request::JupyterPositronPosition;
 use amalthea::wire::execute_request::JupyterPositronRange;
-use amalthea::wire::jupyter_message::JupyterMessage;
 use amalthea::wire::jupyter_message::Message;
 use amalthea::wire::stream::Stream;
 use ark::console::SessionMode;
@@ -804,18 +802,6 @@ impl DummyArkFrontend {
         let msg = self.recv_iopub_next();
         match msg {
             Message::CommMsg(data) => data.content,
-            other => panic!("Expected CommMsg, got {:?}", other),
-        }
-    }
-
-    /// Receive from IOPub and assert CommMsg message, returning the whole
-    /// message so the parent header can be checked.
-    /// Automatically skips any Stream messages.
-    #[track_caller]
-    pub fn recv_iopub_comm_msg_message(&self) -> JupyterMessage<CommWireMsg> {
-        let msg = self.recv_iopub_next();
-        match msg {
-            Message::CommMsg(data) => data,
             other => panic!("Expected CommMsg, got {:?}", other),
         }
     }
