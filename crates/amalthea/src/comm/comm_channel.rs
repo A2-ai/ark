@@ -76,6 +76,14 @@ pub enum CommMsg {
     /// used for events.
     Data(Value),
 
+    /// Like `Data`, but emitted by the backend on behalf of a known request.
+    /// The `comm_msg` sent on IOPub names `parent_header` as its parent, as
+    /// output produced while handling a request does. Outgoing only.
+    DataWithParent {
+        parent_header: JupyterHeader,
+        data: Value,
+    },
+
     /// A message indicating that the comm channel should be closed.
     Close,
 }

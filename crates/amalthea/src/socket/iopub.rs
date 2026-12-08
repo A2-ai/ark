@@ -330,6 +330,15 @@ impl IOPub {
                 Message::CommMsg(self.message(CommWireMsg { comm_id, data }))
             },
 
+            CommMsg::DataWithParent {
+                parent_header,
+                data,
+            } => {
+                // Event emitted on behalf of a request: the comm names it as parent
+                let payload = CommWireMsg { comm_id, data };
+                Message::CommMsg(self.message_with_header(parent_header, payload))
+            },
+
             CommMsg::Rpc {
                 id: _,
                 parent_header,

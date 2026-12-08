@@ -104,6 +104,10 @@ impl ArkComm {
                 CommMsg::Open { .. } => {
                     log::warn!("Ark Comm: Unexpected Open message received");
                 },
+
+                CommMsg::DataWithParent { .. } => {
+                    log::warn!("Ark Comm: Unexpected outgoing message received");
+                },
             }
         }
 
