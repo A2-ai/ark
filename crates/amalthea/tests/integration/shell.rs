@@ -74,8 +74,18 @@ impl Shell {
         }
     }
 
-    // Simluates an input request
-    fn prompt_for_input(&self, originator: Originator) -> Receiver<amalthea::Result<InputReply>> {
+    // Simluates an input request. Returns the reply channel and a sender
+    // of it that the caller keeps while it waits: on interrupt StdIn drops
+    // its own sender, and the wait must then end on the interrupt rather
+    // than on a disconnected channel. Ark's `read_console()` keeps a sender
+    // for the same reason.
+    fn prompt_for_input(
+        &self,
+        originator: Originator,
+    ) -> (
+        Receiver<amalthea::Result<InputReply>>,
+        Sender<amalthea::Result<InputReply>>,
+    ) {
         let (reply_tx, reply_rx) = bounded(1);
         if let Err(err) = self
             .stdin_request_tx
@@ -85,12 +95,12 @@ impl Shell {
                     prompt: String::from("Amalthea Echo> "),
                     password: false,
                 },
-                reply_tx,
+                reply_tx: reply_tx.clone(),
             }))
         {
             warn!("Could not prompt for input: {}", err);
         }
-        reply_rx
+        (reply_rx, reply_tx)
     }
 
     // Simulates a UI comm request for a password, carried on StdIn
@@ -180,9 +190,12 @@ impl Shell {
             // Forget interrupts that arrived while no prompt was waiting
             while self.interrupt_rx.try_recv().is_ok() {}
 
-            let reply_rx = self.prompt_for_input(originator.clone());
+            let (reply_rx, _reply_tx) = self.prompt_for_input(originator.clone());
 
-            // Block for the reply or an interrupt
+            // Block for the reply or an interrupt. Control tells StdIn about
+            // an interrupt before it tells us, so StdIn may already have
+            // given up on the request; `_reply_tx` keeps `reply_rx` from
+            // becoming ready in that window.
             let text = select! {
                 recv(reply_rx) -> reply => reply.unwrap().unwrap().value,
                 recv(self.interrupt_rx) -> _ => String::from("<interrupted>"),
