@@ -312,8 +312,8 @@ impl ShellHandler for Shell {
                     // Close the channel and exit the thread.
                     break;
                 },
-                CommMsg::Open { .. } => {
-                    // Open is only used for outgoing messages, not expected here
+                CommMsg::Open { .. } | CommMsg::DataWithParent { .. } => {
+                    // Only used for outgoing messages, not expected here
                 },
             }
         });

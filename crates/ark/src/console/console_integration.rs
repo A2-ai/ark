@@ -33,8 +33,21 @@ impl Console {
                 .as_ref()
                 .map(|r| &r.originator)
                 .or(self.comm_msg_originator.as_ref()),
+            event_parent: self.execution_parent(),
             stdin_request_tx: &self.stdin_request_tx,
         })
+    }
+
+    /// Header of the `execute_request` being evaluated, if any. `None`
+    /// between executions.
+    ///
+    /// This can't tell the request's own code from callbacks that R runs while
+    /// evaluating it (task callbacks, finalizers): those get the request's
+    /// header too.
+    fn execution_parent(&self) -> Option<&JupyterHeader> {
+        self.active_request
+            .as_ref()
+            .map(|request| &request.originator.header)
     }
 
     pub(crate) fn try_ui_comm(&self) -> anyhow::Result<UiCommRef<'_>> {
@@ -252,12 +265,17 @@ pub(crate) enum FrontendCallOutcome {
 pub(crate) struct UiCommRef<'a> {
     comm: Rc<ConsoleComm>,
     originator: Option<&'a Originator>,
+    /// Parent header of the events sent through this reference. See
+    /// `Console::execution_parent()`.
+    event_parent: Option<&'a JupyterHeader>,
     stdin_request_tx: &'a Sender<StdInRequest>,
 }
 
 impl UiCommRef<'_> {
     pub(crate) fn send_event(&self, event: &UiFrontendEvent) {
-        self.comm.ctx.send_event(event);
+        self.comm
+            .ctx
+            .send_event_with_parent(event, self.event_parent.cloned());
     }
 
     pub(crate) fn busy(&self, busy: bool) {
