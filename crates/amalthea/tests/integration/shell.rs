@@ -55,7 +55,6 @@ use serde_json::json;
 pub struct Shell {
     iopub: Sender<IOPubMessage>,
     stdin_request_tx: Sender<StdInRequest>,
-    stdin_reply_rx: Receiver<amalthea::Result<InputReply>>,
     interrupt_rx: Receiver<()>,
     execution_count: u32,
 }
@@ -65,20 +64,19 @@ impl Shell {
     pub fn new(
         iopub: Sender<IOPubMessage>,
         stdin_request_tx: Sender<StdInRequest>,
-        stdin_reply_rx: Receiver<amalthea::Result<InputReply>>,
         interrupt_rx: Receiver<()>,
     ) -> Self {
         Self {
             iopub,
             stdin_request_tx,
-            stdin_reply_rx,
             interrupt_rx,
             execution_count: 0,
         }
     }
 
     // Simluates an input request
-    fn prompt_for_input(&self, originator: Originator) {
+    fn prompt_for_input(&self, originator: Originator) -> Receiver<amalthea::Result<InputReply>> {
+        let (reply_tx, reply_rx) = bounded(1);
         if let Err(err) = self
             .stdin_request_tx
             .send(StdInRequest::Input(ShellInputRequest {
@@ -87,10 +85,12 @@ impl Shell {
                     prompt: String::from("Amalthea Echo> "),
                     password: false,
                 },
+                reply_tx,
             }))
         {
             warn!("Could not prompt for input: {}", err);
         }
+        reply_rx
     }
 
     // Simulates a UI comm request for a password, carried on StdIn
@@ -180,11 +180,11 @@ impl Shell {
             // Forget interrupts that arrived while no prompt was waiting
             while self.interrupt_rx.try_recv().is_ok() {}
 
-            self.prompt_for_input(originator.clone());
+            let reply_rx = self.prompt_for_input(originator.clone());
 
             // Block for the reply or an interrupt
             let text = select! {
-                recv(self.stdin_reply_rx) -> reply => reply.unwrap().unwrap().value,
+                recv(reply_rx) -> reply => reply.unwrap().unwrap().value,
                 recv(self.interrupt_rx) -> _ => String::from("<interrupted>"),
             };
 

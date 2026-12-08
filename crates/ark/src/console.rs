@@ -216,9 +216,6 @@ pub struct Console {
     /// calls triggered by e.g. `readline()`.
     stdin_request_tx: Sender<StdInRequest>,
 
-    /// Input replies from the frontend. Waited on in `ReadConsole()` after a request.
-    stdin_reply_rx: Receiver<amalthea::Result<InputReply>>,
-
     /// IOPub channel for broadcasting outputs
     iopub_tx: Sender<IOPubMessage>,
 

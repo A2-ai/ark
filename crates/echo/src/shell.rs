@@ -20,7 +20,6 @@ use amalthea::wire::execute_request::ExecuteRequest;
 use amalthea::wire::execute_result::ExecuteResult;
 use amalthea::wire::history_reply::HistoryReply;
 use amalthea::wire::history_request::HistoryRequest;
-use amalthea::wire::input_reply::InputReply;
 use amalthea::wire::inspect_reply::InspectReply;
 use amalthea::wire::inspect_request::InspectRequest;
 use amalthea::wire::is_complete_reply::IsComplete;
@@ -40,20 +39,14 @@ use serde_json::json;
 pub struct Shell {
     iopub: Sender<IOPubMessage>,
     _stdin_request_tx: Sender<StdInRequest>,
-    _stdin_reply_rx: Receiver<amalthea::Result<InputReply>>,
     execution_count: u32,
 }
 
 impl Shell {
-    pub fn new(
-        iopub: Sender<IOPubMessage>,
-        stdin_request_tx: Sender<StdInRequest>,
-        stdin_reply_rx: Receiver<amalthea::Result<InputReply>>,
-    ) -> Self {
+    pub fn new(iopub: Sender<IOPubMessage>, stdin_request_tx: Sender<StdInRequest>) -> Self {
         Self {
             iopub,
             _stdin_request_tx: stdin_request_tx,
-            _stdin_reply_rx: stdin_reply_rx,
             execution_count: 0,
         }
     }

@@ -10,6 +10,7 @@ use std::time::Duration;
 use amalthea::comm::base_comm::JsonRpcReply;
 use amalthea::comm::base_comm::JsonRpcResult;
 use amalthea::session::Session;
+use amalthea::socket::stdin::StdInInbound;
 use amalthea::socket::stdin::StdInRequest;
 use amalthea::socket::stdin::Stdin;
 use amalthea::wire::header::JupyterHeader;
@@ -24,6 +25,9 @@ use amalthea::wire::status::ExecutionState;
 use assert_matches::assert_matches;
 use crossbeam::channel::bounded;
 use crossbeam::channel::unbounded;
+use crossbeam::channel::Receiver;
+use crossbeam::channel::RecvTimeoutError;
+use crossbeam::channel::Sender;
 use serde_json::json;
 
 use crate::dummy_frontend::DummyAmaltheaFrontend;
@@ -138,69 +142,162 @@ fn test_stdin_input_reply_of_wrong_kind_is_dropped() {
     finish_execution(&frontend, "password", execution_count, "\"right\"");
 }
 
-/// A reply without a parent header can't be matched to a request. It is
-/// taken by the request now waiting, but one that was queued before the
-/// request was sent answers an earlier request and is dropped.
+/// The socket thread can forward a message it received before it sent the
+/// request after the StdIn thread handed the request over. Such a message
+/// comes before `RequestSent` and is dropped, even without a parent header.
+/// A parentless reply that comes after `RequestSent` is taken.
 #[test]
-fn test_stdin_reply_without_parent_queued_before_request_is_dropped() {
-    let session = Session::create("").unwrap();
-    let (inbound_tx, inbound_rx) = unbounded();
-    let (outbound_tx, outbound_rx) = unbounded();
-    let (request_tx, request_rx) = bounded(1);
-    let (reply_tx, reply_rx) = unbounded();
-    let (_interrupt_tx, interrupt_rx) = bounded(1);
+fn test_stdin_reply_received_before_request_was_sent_is_dropped() {
+    let stdin = StdinHarness::start();
 
-    let stdin = Stdin::new(inbound_rx, outbound_tx, session.clone());
-    let listener = std::thread::spawn(move || stdin.listen(request_rx, reply_tx, interrupt_rx));
+    let (_, reply_rx) = stdin.request_input();
+    stdin.receive(stdin.input_reply(None, "stale"));
+    stdin.request_sent();
+    stdin.receive(stdin.input_reply(None, "fresh"));
 
-    let parentless_reply = |value: &str| {
-        Ok(Message::InputReply(JupyterMessage::create(
+    assert_eq!(recv_value(&reply_rx), "fresh");
+    assert_no_reply(&reply_rx);
+}
+
+/// A reply to request A that StdIn forwards after the backend gave up on A
+/// (for instance on interrupt) goes to A's reply channel. It can't reach the
+/// backend's next request B, and StdIn keeps serving B.
+#[test]
+fn test_stdin_reply_to_abandoned_request_does_not_reach_next_request() {
+    let stdin = StdinHarness::start();
+
+    // Request A. The backend still holds A's channel but no longer reads it.
+    let (request_a, reply_a_rx) = stdin.request_input();
+    stdin.request_sent();
+    stdin.receive(stdin.input_reply(Some(&request_a), "for A"));
+
+    // Request B
+    let (request_b, reply_b_rx) = stdin.request_input();
+    stdin.request_sent();
+    stdin.receive(stdin.input_reply(Some(&request_b), "for B"));
+
+    assert_eq!(recv_value(&reply_b_rx), "for B");
+    assert_no_reply(&reply_b_rx);
+    assert_eq!(recv_value(&reply_a_rx), "for A");
+}
+
+/// The backend dropped A's reply channel before StdIn forwarded A's reply.
+/// The reply is dropped and StdIn keeps serving the next request.
+#[test]
+fn test_stdin_reply_to_dropped_request_channel_is_dropped() {
+    let stdin = StdinHarness::start();
+
+    let (request_a, reply_a_rx) = stdin.request_input();
+    stdin.request_sent();
+    drop(reply_a_rx);
+    stdin.receive(stdin.input_reply(Some(&request_a), "for A"));
+
+    let (request_b, reply_b_rx) = stdin.request_input();
+    stdin.request_sent();
+    stdin.receive(stdin.input_reply(Some(&request_b), "for B"));
+
+    assert_eq!(recv_value(&reply_b_rx), "for B");
+    assert_no_reply(&reply_b_rx);
+}
+
+/// Drives `Stdin::listen()` with plain channels, playing the socket thread
+struct StdinHarness {
+    session: Session,
+    inbound_tx: Sender<StdInInbound>,
+    outbound_rx: Receiver<OutboundMessage>,
+    request_tx: Sender<StdInRequest>,
+    _interrupt_tx: Sender<bool>,
+}
+
+impl StdinHarness {
+    fn start() -> Self {
+        let session = Session::create("").unwrap();
+        let (inbound_tx, inbound_rx) = unbounded();
+        let (outbound_tx, outbound_rx) = unbounded();
+        let (request_tx, request_rx) = bounded(1);
+        let (interrupt_tx, interrupt_rx) = bounded(1);
+
+        let stdin = Stdin::new(inbound_rx, outbound_tx, session.clone());
+        std::thread::spawn(move || stdin.listen(request_rx, interrupt_rx));
+
+        Self {
+            session,
+            inbound_tx,
+            outbound_rx,
+            request_tx,
+            _interrupt_tx: interrupt_tx,
+        }
+    }
+
+    /// Hands an input request to StdIn and returns the header of the
+    /// `input_request` it sends and the request's reply channel
+    fn request_input(&self) -> (JupyterHeader, Receiver<amalthea::Result<InputReply>>) {
+        let (reply_tx, reply_rx) = bounded(1);
+        let originator = Originator {
+            zmq_identities: Vec::new(),
+            header: JupyterHeader::create(
+                String::from("execute_request"),
+                self.session.session_id.clone(),
+                self.session.username.clone(),
+            ),
+            metadata: json!({}),
+        };
+        self.request_tx
+            .send(StdInRequest::Input(ShellInputRequest {
+                originator,
+                request: InputRequest {
+                    prompt: String::from("> "),
+                    password: false,
+                },
+                reply_tx,
+            }))
+            .unwrap();
+
+        let outbound = self.outbound_rx.recv_timeout(TIMEOUT).unwrap();
+        let OutboundMessage::StdIn(Message::InputRequest(request)) = outbound else {
+            panic!("Expected an input request");
+        };
+        (request.header, reply_rx)
+    }
+
+    /// The socket thread sent the request
+    fn request_sent(&self) {
+        self.inbound_tx.send(StdInInbound::RequestSent).unwrap();
+    }
+
+    /// The socket thread received `message`
+    fn receive(&self, message: Message) {
+        self.inbound_tx
+            .send(StdInInbound::Message(Ok(message)))
+            .unwrap();
+    }
+
+    fn input_reply(&self, parent: Option<&JupyterHeader>, value: &str) -> Message {
+        Message::InputReply(JupyterMessage::create(
             InputReply {
                 value: String::from(value),
             },
-            None,
-            &session,
-        )))
-    };
+            parent.cloned(),
+            &self.session,
+        ))
+    }
+}
 
-    inbound_tx.send(parentless_reply("stale")).unwrap();
+const TIMEOUT: Duration = Duration::from_secs(10);
 
-    let originator = Originator {
-        zmq_identities: Vec::new(),
-        header: JupyterHeader::create(
-            String::from("execute_request"),
-            session.session_id.clone(),
-            session.username.clone(),
-        ),
-        metadata: json!({}),
-    };
-    request_tx
-        .send(StdInRequest::Input(ShellInputRequest {
-            originator,
-            request: InputRequest {
-                prompt: String::from("> "),
-                password: false,
-            },
-        }))
-        .unwrap();
+#[track_caller]
+fn recv_value(reply_rx: &Receiver<amalthea::Result<InputReply>>) -> String {
+    reply_rx.recv_timeout(TIMEOUT).unwrap().unwrap().value
+}
 
-    let timeout = Duration::from_secs(10);
-    let OutboundMessage::StdIn(Message::InputRequest(_)) =
-        outbound_rx.recv_timeout(timeout).unwrap()
-    else {
-        panic!("Expected an input request");
-    };
-
-    inbound_tx.send(parentless_reply("fresh")).unwrap();
-    assert_eq!(
-        reply_rx.recv_timeout(timeout).unwrap().unwrap().value,
-        "fresh"
-    );
-    assert!(reply_rx.recv_timeout(Duration::from_millis(100)).is_err());
-
-    // Disconnecting the request channel shuts the listener down
-    drop(request_tx);
-    listener.join().unwrap();
+/// StdIn is done with the request and has dropped its sender: no other
+/// reply can come on this channel
+#[track_caller]
+fn assert_no_reply(reply_rx: &Receiver<amalthea::Result<InputReply>>) {
+    assert!(matches!(
+        reply_rx.recv_timeout(TIMEOUT),
+        Err(RecvTimeoutError::Disconnected)
+    ));
 }
 
 /// Starts executing `code` and returns its execution count and the id of

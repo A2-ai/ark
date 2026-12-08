@@ -31,12 +31,12 @@ use crate::socket::heartbeat::Heartbeat;
 use crate::socket::iopub::IOPub;
 use crate::socket::iopub::IOPubMessage;
 use crate::socket::shell::Shell;
+use crate::socket::stdin::StdInInbound;
 use crate::socket::stdin::StdInRequest;
 use crate::socket::stdin::Stdin;
 use crate::socket::Socket;
 use crate::stream_capture::StreamCapture;
 use crate::wire::handshake_request::HandshakeRequest;
-use crate::wire::input_reply::InputReply;
 use crate::wire::jupyter_message::JupyterMessage;
 use crate::wire::jupyter_message::Message;
 use crate::wire::jupyter_message::OutboundMessage;
@@ -68,13 +68,11 @@ pub struct ConnectionChannels {
     /// Receiver channel for the stdin socket; when input is needed, the
     /// language runtime can request it by sending an StdInRequest::Input to
     /// this channel. The frontend will prompt the user for input and
-    /// the reply will be delivered via `stdin_reply_tx`.
+    /// the reply will be delivered via the request's own `reply_tx`.
     /// https://jupyter-client.readthedocs.io/en/stable/messaging.html#messages-on-the-stdin-router-dealer-channel.
     /// Note that we've extended the StdIn socket to support synchronous requests
     /// from a comm, see `StdInRequest::Comm`.
     pub stdin_request_rx: Receiver<StdInRequest>,
-    /// Transmission channel for StdIn replies
-    pub stdin_reply_tx: Sender<crate::Result<InputReply>>,
 }
 
 /// Connects the Kernel to the frontend
@@ -211,7 +209,6 @@ pub fn connect(
             stdin_inbound_rx,
             stdin_outbound_tx,
             channels.stdin_request_rx,
-            channels.stdin_reply_tx,
             stdin_interrupt_rx,
             stdin_session,
         )
@@ -433,15 +430,14 @@ fn heartbeat_thread(socket: Socket) -> Result<(), Error> {
 
 /// Starts the stdin thread.
 fn stdin_thread(
-    inbound_rx: Receiver<crate::Result<Message>>,
+    inbound_rx: Receiver<StdInInbound>,
     outbound_tx: Sender<OutboundMessage>,
     stdin_request_rx: Receiver<StdInRequest>,
-    stdin_reply_tx: Sender<crate::Result<InputReply>>,
     interrupt_rx: Receiver<bool>,
     session: Session,
 ) -> Result<(), Error> {
     let stdin = Stdin::new(inbound_rx, outbound_tx, session);
-    stdin.listen(stdin_request_rx, stdin_reply_tx, interrupt_rx);
+    stdin.listen(stdin_request_rx, interrupt_rx);
     Ok(())
 }
 
@@ -469,7 +465,7 @@ fn stdin_thread(
 fn socket_bridge_thread(
     outbound_notif_socket: Socket,
     stdin_socket: Socket,
-    stdin_inbound_tx: Sender<crate::Result<Message>>,
+    stdin_inbound_tx: Sender<StdInInbound>,
     iopub_socket: Socket,
     iopub_inbound_tx: Sender<crate::Result<SubscriptionMessage>>,
     zmq_outbound_rx: Receiver<OutboundMessage>,
@@ -499,7 +495,9 @@ fn socket_bridge_thread(
     let forward_outbound = || {
         while let Ok(outbound_msg) = zmq_outbound_rx.try_recv() {
             let result = match outbound_msg {
-                OutboundMessage::StdIn(msg) => msg.send(&stdin_socket),
+                OutboundMessage::StdIn(msg) => {
+                    send_stdin_request(&stdin_socket, &stdin_inbound_tx, msg)
+                },
                 OutboundMessage::IOPub(msg) => msg.send(&iopub_socket),
             };
             if let Err(err) = result {
@@ -508,12 +506,11 @@ fn socket_bridge_thread(
         }
     };
 
-    // Forwards 0MQ message from the frontend to the corresponding
-    // Amalthea channel.
+    // Forwards 0MQ message from the frontend to the StdIn thread.
     let forward_inbound =
-        |socket: &Socket, inbound_tx: &Sender<crate::Result<Message>>| -> anyhow::Result<()> {
+        |socket: &Socket, inbound_tx: &Sender<StdInInbound>| -> anyhow::Result<()> {
             let msg = Message::read_from_socket(socket);
-            inbound_tx.send(msg)?;
+            inbound_tx.send(StdInInbound::Message(msg))?;
             Ok(())
         };
 
@@ -568,6 +565,35 @@ fn socket_bridge_thread(
             debug_panic!("Could not find readable message");
         }
     }
+}
+
+/// Sends a request to the frontend on the StdIn socket.
+///
+/// The messages already received on the socket are forwarded to the StdIn
+/// thread first, then the request is sent, then `StdInInbound::RequestSent`
+/// is forwarded. This thread owns the socket, so these three steps can't
+/// interleave with receiving: the StdIn thread can tell the messages received
+/// before the request was sent, which can't answer it, from those received
+/// after.
+fn send_stdin_request(
+    socket: &Socket,
+    inbound_tx: &Sender<StdInInbound>,
+    request: Message,
+) -> crate::Result<()> {
+    while matches!(socket.socket.poll(zmq::POLLIN, 0), Ok(n) if n > 0) {
+        let msg = Message::read_from_socket(socket);
+        if inbound_tx.send(StdInInbound::Message(msg)).is_err() {
+            break;
+        }
+    }
+
+    let result = request.send(socket);
+
+    if let Err(err) = inbound_tx.send(StdInInbound::RequestSent) {
+        log::trace!("StdIn thread is gone: {err:?}");
+    }
+
+    result
 }
 
 /// A channel forwarder that consumes from a source channel, forwards to a
@@ -798,4 +824,80 @@ pub(crate) fn port_from_socket(socket: &Socket) -> crate::Result<u16> {
     };
 
     Ok(port)
+}
+
+#[cfg(test)]
+mod tests {
+    use crossbeam::channel::unbounded;
+
+    use super::send_stdin_request;
+    use crate::session::Session;
+    use crate::socket::stdin::StdInInbound;
+    use crate::socket::Socket;
+    use crate::wire::input_reply::InputReply;
+    use crate::wire::input_request::InputRequest;
+    use crate::wire::jupyter_message::JupyterMessage;
+    use crate::wire::jupyter_message::Message;
+
+    /// A reply already received on the socket when a request is sent is
+    /// forwarded before `RequestSent`, so StdIn can tell it was received
+    /// before the request was sent.
+    #[test]
+    fn test_send_stdin_request_forwards_received_messages_first() {
+        let session = Session::create("").unwrap();
+        let ctx = zmq::Context::new();
+        let endpoint = String::from("inproc://send-stdin-request");
+        let kernel_socket = Socket::new_pair(
+            session.clone(),
+            ctx.clone(),
+            String::from("Stdin"),
+            None,
+            endpoint.clone(),
+            true,
+        )
+        .unwrap();
+        let frontend_socket = Socket::new_pair(
+            session.clone(),
+            ctx,
+            String::from("Frontend"),
+            None,
+            endpoint,
+            false,
+        )
+        .unwrap();
+
+        // A reply to an earlier request is waiting on the socket
+        let stale = InputReply {
+            value: String::from("stale"),
+        };
+        JupyterMessage::create(stale, None, &session)
+            .send(&frontend_socket)
+            .unwrap();
+        assert!(kernel_socket.poll_incoming(10000).unwrap());
+
+        let (inbound_tx, inbound_rx) = unbounded();
+        let request = InputRequest {
+            prompt: String::from("> "),
+            password: false,
+        };
+        let request = Message::InputRequest(JupyterMessage::create(request, None, &session));
+        send_stdin_request(&kernel_socket, &inbound_tx, request).unwrap();
+
+        let StdInInbound::Message(Ok(Message::InputReply(reply))) = inbound_rx.try_recv().unwrap()
+        else {
+            panic!("Expected the waiting reply first");
+        };
+        assert_eq!(reply.content.value, "stale");
+        assert!(matches!(
+            inbound_rx.try_recv().unwrap(),
+            StdInInbound::RequestSent
+        ));
+        assert!(inbound_rx.try_recv().is_err());
+
+        // The request reached the frontend
+        assert!(matches!(
+            Message::read_from_socket(&frontend_socket).unwrap(),
+            Message::InputRequest(_)
+        ));
+    }
 }
