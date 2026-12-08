@@ -261,7 +261,10 @@ impl RConnection {
                 break;
             });
 
-            log::trace!("Connection Pane: Received message from front end: {msg:?}");
+            log::trace!(
+                "Connection Pane: Received message from front end: {}",
+                msg.describe()
+            );
 
             if let CommMsg::Close = msg {
                 log::trace!("Connection Pane: Received a close message.");

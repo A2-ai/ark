@@ -12,6 +12,8 @@ use amalthea::comm::base_comm::json_rpc_error;
 use amalthea::comm::base_comm::JsonRpcErrorCode;
 use amalthea::comm::comm_channel::CommMsg;
 use amalthea::comm::event::CommEvent;
+use amalthea::log_content::json_rpc_method;
+use amalthea::log_content::Redacted;
 use amalthea::socket::comm::CommOutgoingTx;
 use amalthea::wire::header::JupyterHeader;
 use crossbeam::channel::Sender;
@@ -141,8 +143,12 @@ pub fn handle_comm_message<Reqs, Reps, Evts>(
             data,
         } => {
             let json = dispatch_rpc(comm_name, data, |req| {
-                let _span = tracing::trace_span!("comm handler", name = comm_name, request = ?req)
-                    .entered();
+                let _span = tracing::trace_span!(
+                    "comm handler",
+                    name = comm_name,
+                    request = ?Redacted(&req)
+                )
+                .entered();
                 rpc_handler(req)
             });
             let response = CommMsg::Rpc {
@@ -155,12 +161,13 @@ pub fn handle_comm_message<Reqs, Reps, Evts>(
         CommMsg::Data(data) => {
             dispatch_event(comm_name, data, |evt| {
                 let _span =
-                    tracing::trace_span!("comm handler", name = comm_name, event = ?evt).entered();
+                    tracing::trace_span!("comm handler", name = comm_name, event = ?Redacted(&evt))
+                        .entered();
                 event_handler(evt)
             });
         },
         other => {
-            log::warn!("Unexpected message for {comm_name}: {other:?}");
+            log::warn!("Unexpected message for {comm_name}: {}", other.describe());
         },
     }
 }
@@ -185,14 +192,18 @@ pub fn handle_rpc_request<Reqs, Reps>(
             data,
         } => (id, parent_header, data),
         other => {
-            log::warn!("Expected RPC message for {comm_name}, got {other:?}");
+            log::warn!(
+                "Expected RPC message for {comm_name}, got {}",
+                other.describe()
+            );
             return;
         },
     };
 
     let json = dispatch_rpc(comm_name, data, |req| {
         let _span =
-            tracing::trace_span!("comm handler", name = comm_name, request = ?req).entered();
+            tracing::trace_span!("comm handler", name = comm_name, request = ?Redacted(&req))
+                .entered();
         request_handler(req)
     });
 
@@ -213,6 +224,7 @@ where
     Reqs: DeserializeOwned + Debug,
     Reps: Serialize,
 {
+    let method = json_rpc_method(&data).map(String::from);
     match serde_json::from_value::<Reqs>(data) {
         Ok(m) => match handler(m) {
             Ok(reply) => match serde_json::to_value(reply) {
@@ -231,8 +243,12 @@ where
             },
         },
         Err(err) => {
+            // The parse error may quote the request's values
+            log::warn!(
+                "No handler for {comm_name} request {method:?} (method not found): {}",
+                Redacted(&err)
+            );
             let message = format!("No handler for {comm_name} request (method not found): {err}");
-            log::warn!("{message}");
             json_rpc_error(JsonRpcErrorCode::MethodNotFound, message)
         },
     }
@@ -245,12 +261,17 @@ fn dispatch_event<Evts>(
 ) where
     Evts: DeserializeOwned + Debug,
 {
+    let method = json_rpc_method(&data).map(String::from);
     match serde_json::from_value::<Evts>(data) {
         Ok(event) => {
             handler(event).log_err();
         },
         Err(err) => {
-            log::warn!("Failed to parse {comm_name} event: {err}");
+            // The parse error may quote the event's values
+            log::warn!(
+                "Failed to parse {comm_name} event {method:?}: {}",
+                Redacted(&err)
+            );
         },
     }
 }

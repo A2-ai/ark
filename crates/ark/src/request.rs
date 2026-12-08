@@ -6,6 +6,7 @@
 //
 
 use amalthea::comm::comm_channel::CommMsg;
+use amalthea::log_content::Content;
 use amalthea::socket::comm::CommOutgoingTx;
 use amalthea::wire::execute_reply::ExecuteReply;
 use amalthea::wire::execute_request::ExecuteRequest;
@@ -31,6 +32,21 @@ pub enum RRequest {
 
     /// Commands from the debugger frontend
     DebugCommand(DebugRequest),
+}
+
+impl RRequest {
+    /// Describes this request for a log line, without the code it carries.
+    pub fn describe(&self) -> String {
+        match self {
+            RRequest::ExecuteCode(req, originator, _) => format!(
+                "execute code {} for {}",
+                Content(&req.code),
+                originator.header.msg_id
+            ),
+            RRequest::Shutdown(restart) => format!("shutdown (restart: {restart})"),
+            RRequest::DebugCommand(command) => format!("debug command {command:?}"),
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -78,4 +94,20 @@ pub enum KernelRequest {
         comm_id: String,
         done_tx: Sender<()>,
     },
+}
+
+impl KernelRequest {
+    /// Describes this request for a log line, without the comm payload it
+    /// carries.
+    pub fn describe(&self) -> String {
+        match self {
+            KernelRequest::CommOpen {
+                comm_id, comm_name, ..
+            } => format!("comm open {comm_id} `{comm_name}`"),
+            KernelRequest::CommMsg { comm_id, msg, .. } => {
+                format!("comm msg {comm_id}: {}", msg.describe())
+            },
+            KernelRequest::CommClose { comm_id, .. } => format!("comm close {comm_id}"),
+        }
+    }
 }

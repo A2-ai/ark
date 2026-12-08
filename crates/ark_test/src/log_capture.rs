@@ -58,3 +58,8 @@ pub fn wait_for_captured_log(substring: &str, timeout: Duration) {
         std::thread::sleep(Duration::from_millis(10));
     }
 }
+
+/// All captured records so far, in the order they were logged.
+pub fn captured_logs() -> Vec<String> {
+    MESSAGES.lock().unwrap().clone()
+}

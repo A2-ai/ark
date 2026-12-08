@@ -6,6 +6,7 @@
  */
 
 use std::error::Error;
+use std::fmt;
 use std::fs::File;
 use std::io::BufReader;
 use std::path::Path;
@@ -14,7 +15,7 @@ use serde::Deserialize;
 
 /// The contents of the Connection File as listed in the Jupyter specfication;
 /// directly parsed from JSON.
-#[derive(Deserialize, Debug)]
+#[derive(Deserialize)]
 pub struct ConnectionFile {
     /// ZeroMQ port: Control channel (kernel interrupts)
     pub control_port: u16,
@@ -43,6 +44,24 @@ pub struct ConnectionFile {
     /// The HMAC-256 signing key, or an empty string for an unauthenticated
     /// connection
     pub key: String,
+}
+
+/// Shows every field but the signing key, of which only the length is shown.
+/// The key is never logged.
+impl fmt::Debug for ConnectionFile {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ConnectionFile")
+            .field("control_port", &self.control_port)
+            .field("shell_port", &self.shell_port)
+            .field("stdin_port", &self.stdin_port)
+            .field("iopub_port", &self.iopub_port)
+            .field("hb_port", &self.hb_port)
+            .field("transport", &self.transport)
+            .field("signature_scheme", &self.signature_scheme)
+            .field("ip", &self.ip)
+            .field("key", &format_args!("<{} bytes>", self.key.len()))
+            .finish()
+    }
 }
 
 impl ConnectionFile {

@@ -6,6 +6,7 @@
  */
 
 use std::error::Error;
+use std::fmt;
 use std::fs::File;
 use std::io::BufReader;
 use std::path::Path;
@@ -15,7 +16,7 @@ use serde::Deserialize;
 use crate::connection_file::ConnectionFile;
 
 /// The contents of the Registration File as implied in JEP 66.
-#[derive(Deserialize, Debug)]
+#[derive(Deserialize)]
 pub struct RegistrationFile {
     /// The transport type to use for ZeroMQ; generally "tcp"
     pub transport: String,
@@ -32,6 +33,20 @@ pub struct RegistrationFile {
 
     /// ZeroMQ port: Registration messages (handshake)
     pub registration_port: u16,
+}
+
+/// Shows every field but the signing key, of which only the length is shown.
+/// The key is never logged.
+impl fmt::Debug for RegistrationFile {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RegistrationFile")
+            .field("transport", &self.transport)
+            .field("signature_scheme", &self.signature_scheme)
+            .field("ip", &self.ip)
+            .field("registration_port", &self.registration_port)
+            .field("key", &format_args!("<{} bytes>", self.key.len()))
+            .finish()
+    }
 }
 
 impl RegistrationFile {

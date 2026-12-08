@@ -113,7 +113,10 @@ impl PendingInputs {
 
             match annotated {
                 Ok(annotated_code) => {
-                    log::trace!("Annotated code: \n```\n{annotated_code}\n```");
+                    log::trace!(
+                        "Annotated code: {}",
+                        amalthea::log_content::Content(&annotated_code)
+                    );
                     harp::ParseInput::SrcFile(&SrcFile::new_virtual_empty_filename(
                         annotated_code.into(),
                     ))
@@ -1243,7 +1246,10 @@ impl Console {
                             Self::on_console_input(buf, buflen, input).unwrap();
                             return ConsoleResult::NewInput;
                         }
-                        log::warn!("Unexpected R request while waiting for stdin input: {req:?}");
+                        log::warn!(
+                            "Unexpected R request while waiting for stdin input: {}",
+                            req.describe()
+                        );
                         continue;
                     }
 
@@ -1483,7 +1489,10 @@ impl Console {
         // so, we `take()` and clear the `active_request` as we're about to
         // complete it and send a reply to unblock the active Shell request.
         let Some(req) = std::mem::take(&mut self.active_request) else {
-            log::info!("No active request to handle, discarding: {value:?}");
+            log::info!(
+                "No active request to handle, discarding: {}",
+                amalthea::log_content::Redacted(&value)
+            );
             return;
         };
 
@@ -1519,7 +1528,14 @@ impl Console {
         TRY_TASKS.open();
 
         // Now unblock Shell, which sends Idle
-        log::trace!("Sending `execute_reply`: {reply:?}");
+        let outcome = match &reply {
+            Ok(reply) => format!(
+                "{:?}, execution count {}",
+                reply.status, reply.execution_count
+            ),
+            Err(_) => String::from("error"),
+        };
+        log::trace!("Sending `execute_reply`: {outcome}");
         req.reply_tx.send(reply).unwrap();
     }
 
@@ -2159,7 +2175,7 @@ impl Console {
     }
 
     fn handle_kernel_request(&mut self, req: KernelRequest) {
-        log::trace!("Received kernel request {req:?}");
+        log::trace!("Received kernel request {}", req.describe());
 
         match req {
             KernelRequest::CommOpen {
@@ -2538,7 +2554,10 @@ impl Console {
             ui.show_message(message);
         } else {
             // Should we emit the message in the Console?
-            log::info!("`show_message`: {message}")
+            log::info!(
+                "`show_message`: {}",
+                amalthea::log_content::Content(&message)
+            )
         }
     }
 

@@ -8,6 +8,7 @@
 use std::cell::Cell;
 
 use amalthea::comm::comm_channel::CommMsg;
+use amalthea::log_content::Content;
 use amalthea::socket::comm::CommSocket;
 use anyhow::anyhow;
 
@@ -78,12 +79,15 @@ impl ArkComm {
                 break;
             };
 
-            log::trace!("Ark Comm: Received message from front end: {msg:?}");
+            log::trace!(
+                "Ark Comm: Received message from front end: {}",
+                msg.describe()
+            );
 
             match msg {
                 CommMsg::Data(data) => {
                     let Ok(event) = serde_json::from_value::<ArkBackendEvent>(data.clone()) else {
-                        log::warn!("Unknown message {data:?}");
+                        log::warn!("Unknown message {}", Content(&data));
                         continue;
                     };
 

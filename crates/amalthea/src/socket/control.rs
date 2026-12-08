@@ -129,7 +129,10 @@ impl Control {
     }
 
     fn handle_shutdown_request(&self, req: JupyterMessage<ShutdownRequest>) -> Result<(), Error> {
-        info!("Received shutdown request, shutting down kernel: {:?}", req);
+        info!(
+            "Received shutdown request, shutting down kernel: {}",
+            req.describe()
+        );
 
         let reply = unwrap!(
             self.handler.handle_shutdown_request(&req.content),
@@ -155,7 +158,7 @@ impl Control {
     }
 
     fn handle_debug_request(&self, req: JupyterMessage<DebugRequest>) -> Result<(), Error> {
-        log::trace!("Received debug request: {:?}", req);
+        log::trace!("Received debug request: {}", req.describe());
 
         let Some(reply) = self.handler.handle_debug_request(&req.content).log_err() else {
             return Ok(());
@@ -168,8 +171,8 @@ impl Control {
 
     fn handle_interrupt_request(&self, req: JupyterMessage<InterruptRequest>) -> Result<(), Error> {
         info!(
-            "Received interrupt request, asking kernel to stop: {:?}",
-            req
+            "Received interrupt request, asking kernel to stop: {}",
+            req.describe()
         );
 
         // Notify StdIn socket first in case it's waiting for

@@ -46,6 +46,7 @@ mod kernel_variables;
 #[cfg(windows)]
 mod kernel_windows_home;
 mod llm_tools;
+mod log_content;
 mod lsp;
 mod lsp_busy;
 mod lsp_completions;

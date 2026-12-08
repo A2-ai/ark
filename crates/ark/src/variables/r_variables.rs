@@ -177,7 +177,10 @@ impl RVariables {
                             break;
                         },
                     };
-                    log::info!("Variables: Received message from frontend: {msg:?}");
+                    log::info!(
+                        "Variables: Received message from frontend: {}",
+                        msg.describe()
+                    );
 
                     // Break out of the loop if the frontend has closed the channel
                     if let CommMsg::Close = msg {

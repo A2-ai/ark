@@ -16,6 +16,20 @@ Console and notebook modes differ in how some output is reported to the frontend
 
 - Autoprint of intermediate expressions. When a single request contains several top-level expressions (e.g. `a` and `b` in `a; b; c`), console mode streams each intermediate result to the frontend, matching R behaviour. Notebook mode emits only the last expression's result, matching how a notebook cell is typically evaluated by Jupyter kernels.
 
+# Logging
+
+## What the log holds
+
+Log lines about Jupyter messages carry the message type, its `msg_id`, its parent's `msg_id` and the size of its content. They never carry the content itself: not the code of an `execute_request`, not the value of an `input_reply` (which may be a password typed at a prompt), not comm payloads. The signing key of the connection file is never logged; only its length is.
+
+## `ARK_UNSAFE_LOG_CONTENT`
+
+An environment variable, off by default. **Unsafe.**
+
+When set to `1` (or `true`), log lines about Jupyter messages also show the message content, for debugging. The log then holds everything sent to and from the kernel at the logged levels, including executed code, values typed at input prompts (passwords too) and comm payloads. Ark logs a warning at start-up when it is set. The signing key stays out of the log either way.
+
+Only set it in a session that handles no secrets, and delete the log afterwards.
+
 # Ark options
 
 ## `ark.error_entrace`

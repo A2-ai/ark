@@ -9,6 +9,10 @@
 
 use std::rc::Rc;
 
+use amalthea::log_content::json_rpc_method;
+use amalthea::log_content::Content;
+use amalthea::log_content::Redacted;
+
 use super::*;
 use crate::data_explorer::r_data_explorer::DataExplorerMode;
 use crate::data_explorer::r_data_explorer::InlineDataExplorerData;
@@ -305,13 +309,17 @@ impl UiCommRef<'_> {
         &self,
         request: UiFrontendRequest,
     ) -> anyhow::Result<FrontendCallOutcome> {
-        log::trace!("Calling frontend method {request:?}");
+        let method = frontend_method(&request);
+        log::trace!(
+            "Calling frontend method `{method}`, params {}",
+            Content(&request)
+        );
 
         let (reply_tx, reply_rx) = bounded(1);
 
         let Some(originator) = self.originator else {
             return Err(anyhow!(
-                "No active request. Can't execute request {request:?}"
+                "No active request. Can't execute request `{method}`"
             ));
         };
 
@@ -340,8 +348,10 @@ impl UiCommRef<'_> {
                     // Deserialize to Rust first to verify the OpenRPC contract.
                     // Errors are propagated to R.
                     if let Err(err) = ui_frontend_reply_from_value(reply.result.clone(), &request) {
+                        // The error may quote the reply's values
                         return Err(anyhow!(
-                            "Can't deserialize RPC reply for {request:?}:\n{err:?}"
+                            "Can't deserialize RPC reply for `{method}`:\n{}",
+                            Redacted(&err)
                         ));
                     }
 
@@ -360,4 +370,13 @@ impl UiCommRef<'_> {
             StdInRpcReply::Interrupt => Ok(FrontendCallOutcome::Interrupted),
         }
     }
+}
+
+/// The method of a frontend request, e.g. `ask_for_password`, without its
+/// params (which may hold a prompt or a default value).
+fn frontend_method(request: &UiFrontendRequest) -> String {
+    serde_json::to_value(request)
+        .ok()
+        .and_then(|value| json_rpc_method(&value).map(String::from))
+        .unwrap_or_default()
 }
