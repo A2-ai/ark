@@ -951,7 +951,10 @@ impl Console {
         _hist: c_int,
     ) -> ConsoleResult {
         let info = self.prompt_info(prompt);
-        log::trace!("R prompt: {}", info.input_prompt);
+        log::trace!(
+            "R prompt: {}",
+            amalthea::log_content::Content(&info.input_prompt)
+        );
 
         // Continuation prompt for the frontend (i.e. `getOption("continue")`).
         // Passed along with the input prompt to `handle_active_request` and
@@ -2245,8 +2248,9 @@ impl Console {
         // Push `\n`
         input.push('\n');
 
-        // Push `\0` (automatically, as it converts to a C string)
-        let input = CString::new(input).unwrap();
+        // Push `\0` (automatically, as it converts to a C string). Input
+        // holding a NUL can't be passed on; the error does not quote it.
+        let input = CString::new(input).map_err(|_| Self::nul_input_error())?;
 
         unsafe {
             libc::strcpy(buf as *mut c_char, input.as_ptr());
@@ -2263,6 +2267,12 @@ impl Console {
     }
 
     // Hitting this means a SINGLE line from the user was longer than the buffer size (>4000 characters)
+    fn nul_input_error() -> amalthea::Error {
+        Error::InvalidConsoleInput(String::from(
+            "Can't pass console input on to R, it contains a NUL character.",
+        ))
+    }
+
     fn buffer_overflow_error() -> amalthea::Error {
         Error::InvalidConsoleInput(String::from(
             "Can't pass console input on to R, a single line exceeds R's internal console buffer size."

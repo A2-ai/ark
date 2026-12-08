@@ -73,18 +73,20 @@ impl fmt::Display for Error {
                     found, expected
                 )
             },
-            Error::InvalidHmac(data, err) => {
+            // The signature, and the hex error that may quote one of its
+            // characters, are not shown
+            Error::InvalidHmac(data, _err) => {
                 write!(
                     f,
-                    "ZeroMQ message HMAC signature {:?} is not a valid hexadecimal value: {}",
-                    data, err
+                    "ZeroMQ message HMAC signature ({} bytes) is not a valid hexadecimal value",
+                    data.len()
                 )
             },
-            Error::BadSignature(sig, err) => {
+            Error::BadSignature(sig, _err) => {
                 write!(
                     f,
-                    "ZeroMQ message HMAC signature {:?} is incorrect: {}",
-                    sig, err
+                    "ZeroMQ message HMAC signature ({} bytes) is incorrect",
+                    sig.len()
                 )
             },
             Error::Utf8Error(part, data, err) => {
@@ -262,4 +264,37 @@ macro_rules! anyhow {
         let message = anyhow::anyhow!($($rest, )*);
         $crate::error::Error::Anyhow(message)
     }}
+}
+
+#[cfg(test)]
+mod tests {
+    use hmac::Hmac;
+    use hmac::KeyInit;
+    use hmac::Mac;
+    use sha2::Sha256;
+
+    use super::Error;
+
+    #[test]
+    fn test_invalid_hmac_shows_no_signature() {
+        let signature = b"5ec2e7a9zq".to_vec();
+        let err = hex::decode(&signature).unwrap_err();
+        let err = Error::InvalidHmac(signature, err);
+        assert_eq!(
+            format!("{err:?}"),
+            "ZeroMQ message HMAC signature (10 bytes) is not a valid hexadecimal value"
+        );
+    }
+
+    #[test]
+    fn test_bad_signature_shows_no_signature() {
+        let signature = hex::decode("5ec2e7a9").unwrap();
+        let mac = Hmac::<Sha256>::new_from_slice(b"key").unwrap();
+        let err = mac.verify_slice(&signature).unwrap_err();
+        let err = Error::BadSignature(signature, err);
+        assert_eq!(
+            format!("{err:?}"),
+            "ZeroMQ message HMAC signature (4 bytes) is incorrect"
+        );
+    }
 }

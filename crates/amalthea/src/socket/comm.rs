@@ -183,7 +183,14 @@ impl CommSocket {
                         },
                     },
                     Err(err) => {
-                        log::trace!("Failed to process {} request: {err}", self.comm_name);
+                        // The handler's error may quote the request or R's
+                        // output. The reply to the frontend keeps it.
+                        log::trace!(
+                            "Failed to process {} request {:?}: {}",
+                            self.comm_name,
+                            json_rpc_method(&data),
+                            Redacted(&err)
+                        );
                         let message = format!(
                             "Failed to process {} request: {err} (request: {data:})",
                             self.comm_name

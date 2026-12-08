@@ -11,7 +11,6 @@ use std::rc::Rc;
 
 use amalthea::log_content::json_rpc_method;
 use amalthea::log_content::Content;
-use amalthea::log_content::Redacted;
 
 use super::*;
 use crate::data_explorer::r_data_explorer::DataExplorerMode;
@@ -82,7 +81,10 @@ impl Console {
 
     pub(crate) fn is_help_url(&self, url: &str) -> bool {
         let Some(HelpPorts { r_port, .. }) = self.help_ports.get() else {
-            log::error!("No help port is available to check if '{url}' is a help url. Is the help comm open?");
+            log::error!(
+                "No help port is available to check if URL {} is a help url. Is the help comm open?",
+                Content(&url)
+            );
             // Fail to recognize this as a help url, allow any fallbacks methods to run instead.
             return false;
         };
@@ -319,7 +321,7 @@ impl UiCommRef<'_> {
 
         let Some(originator) = self.originator else {
             return Err(anyhow!(
-                "No active request. Can't execute request `{method}`"
+                "No active request. Can't execute request {request:?}"
             ));
         };
 
@@ -347,11 +349,11 @@ impl UiCommRef<'_> {
                 JsonRpcReply::Result(reply) => {
                     // Deserialize to Rust first to verify the OpenRPC contract.
                     // Errors are propagated to R.
+                    // This error is returned to R, not logged, and keeps the
+                    // details of the request and the parse error.
                     if let Err(err) = ui_frontend_reply_from_value(reply.result.clone(), &request) {
-                        // The error may quote the reply's values
                         return Err(anyhow!(
-                            "Can't deserialize RPC reply for `{method}`:\n{}",
-                            Redacted(&err)
+                            "Can't deserialize RPC reply for {request:?}:\n{err:?}"
                         ));
                     }
 

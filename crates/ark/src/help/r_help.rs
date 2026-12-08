@@ -143,7 +143,7 @@ impl RHelp {
         r_port: u16,
         proxy_port: u16,
     ) -> anyhow::Result<()> {
-        log::trace!("{event:#?}");
+        log::trace!("{:#?}", amalthea::log_content::Redacted(&event));
         match event {
             HelpEvent::ShowHelpUrl(params) => {
                 Self::handle_show_help_url(params, ctx, r_port, proxy_port)
@@ -184,9 +184,9 @@ impl RHelp {
         };
 
         log::trace!(
-            "Sending frontend event `ShowHelp` with R url '{}' and proxy url '{}'",
-            params.url,
-            url
+            "Sending frontend event `ShowHelp` with R url {} and proxy url {}",
+            amalthea::log_content::Content(&params.url),
+            amalthea::log_content::Content(&url)
         );
 
         let msg = HelpFrontendEvent::ShowHelp(ShowHelpParams {
@@ -200,7 +200,7 @@ impl RHelp {
         Ok(())
     }
 
-    #[tracing::instrument(level = "trace", skip(self))]
+    #[tracing::instrument(level = "trace", skip_all)]
     fn show_help_topic(&self, topic: String, package: Option<String>) -> anyhow::Result<bool> {
         // Suggestions carry literal aliases separately from their package. All
         // other requests retain custom-handler-first expression resolution.
@@ -252,9 +252,9 @@ impl RHelp {
             Err(err) => {
                 // Could not parse/eval the topic; no custom handler.
                 log::warn!(
-                    "Could not parse/eval help topic expression '{}': {:?}",
-                    topic,
-                    err
+                    "Could not parse/eval help topic expression {}: {}",
+                    amalthea::log_content::Content(&topic),
+                    amalthea::log_content::Redacted(&err)
                 );
                 return Ok(None);
             },
@@ -267,7 +267,10 @@ impl RHelp {
             let mut fun = RFunction::new_inlined(handler);
             match fun.call_in(env.sexp) {
                 Err(err) => {
-                    log::error!("Error calling help handler: {err:?}");
+                    log::error!(
+                        "Error calling help handler: {}",
+                        amalthea::log_content::Redacted(&err)
+                    );
                     return Err(anyhow!("Error calling help handler: {err:?}"));
                 },
                 Ok(result) => {

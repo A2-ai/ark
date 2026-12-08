@@ -535,6 +535,8 @@ dependencies = [
  "stdext",
  "tempfile",
  "tower-lsp-server",
+ "tracing",
+ "tracing-subscriber",
  "tree-sitter",
  "url",
  "uuid",

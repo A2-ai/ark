@@ -237,8 +237,13 @@ where
                 },
             },
             Err(err) => {
+                // The handler's error may quote the request or R's output (e.g.
+                // an R error message). The reply to the frontend keeps it.
+                log::warn!(
+                    "Failed to process {comm_name} request {method:?}: {}",
+                    Redacted(&err)
+                );
                 let message = format!("Failed to process {comm_name} request: {err}");
-                log::warn!("{message}");
                 json_rpc_error(JsonRpcErrorCode::InternalError, message)
             },
         },
@@ -264,7 +269,13 @@ fn dispatch_event<Evts>(
     let method = json_rpc_method(&data).map(String::from);
     match serde_json::from_value::<Evts>(data) {
         Ok(event) => {
-            handler(event).log_err();
+            // The handler's error may quote the event or R's output
+            if let Err(err) = handler(event) {
+                log::error!(
+                    "Failed to handle {comm_name} event {method:?}: {}",
+                    Redacted(&err)
+                );
+            }
         },
         Err(err) => {
             // The parse error may quote the event's values
