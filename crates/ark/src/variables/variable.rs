@@ -13,6 +13,7 @@ use amalthea::comm::variables_comm::ClipboardFormatFormat;
 use amalthea::comm::variables_comm::Variable;
 use amalthea::comm::variables_comm::VariableKind;
 use anyhow::anyhow;
+use harp::call::r_expr_quote;
 use harp::call::RArgument;
 use harp::environment::r_ns_env;
 use harp::environment::Binding;
@@ -2016,7 +2017,7 @@ fn s7_property_names(x: SEXP) -> Vec<String> {
 }
 
 /// The property specifications are a named list stored in the `properties`
-/// attribute of the class object.
+/// attribute of the class object (see [s7_class]).
 fn s7_property_specs(x: SEXP) -> Option<RObject> {
     let class = s7_class(x)?;
     let specs = class.get_attribute("properties")?;
@@ -2031,17 +2032,24 @@ fn s7_property_specs(x: SEXP) -> Option<RObject> {
 /// both, and only reads attributes, so it runs no user code. Resolving the
 /// reference reads a variable S7 assigned in it, so it loads no package.
 ///
-/// If S7 isn't loaded, the class is read from the attributes only, which
-/// finds the class of objects made before S7 1.0. A reference is not
-/// resolved, so other objects are shown without properties.
+/// If S7 isn't loaded, resolve the class from the attributes directly.
+/// With S7 loaded, quote the object because it may itself be an R call.
 fn s7_class(x: SEXP) -> Option<RObject> {
     let class = if s7_is_loaded() {
-        RFunction::new("S7", "S7_class").add(x).call().log_err()?
+        RFunction::new("S7", "S7_class")
+            .add(r_expr_quote(x))
+            .call()
+            .log_err()?
     } else {
         let object = RObject::view(x);
-        object
-            .get_attribute("_S7_class")
-            .or_else(|| object.get_attribute("S7_class"))?
+        if let Some(reference) = object.get_attribute("_S7_class") {
+            if r_typeof(reference.sexp) != ENVSXP {
+                return None;
+            }
+            Environment::view(reference.sexp).get("class").ok()?
+        } else {
+            object.get_attribute("S7_class")?
+        }
     };
     r_inherits(class.sexp, "S7_class").then_some(class)
 }
@@ -2069,7 +2077,7 @@ fn s7_property_is_dynamic(spec: &RObject) -> bool {
 fn s7_property_value(x: SEXP, name: &str) -> RObject {
     let value = if s7_is_loaded() {
         RFunction::new("S7", "prop")
-            .add(x)
+            .add(r_expr_quote(x))
             .add(name)
             .call()
             .log_err()
@@ -2164,9 +2172,9 @@ fn s7_data(x: SEXP) -> Option<RObject> {
 /// such as `"factor"` or `c("POSIXct", "POSIXt")`. Returns `None` if the
 /// object extends a base type or no parent at all.
 ///
-/// The parent chain starts at the class of the object and follows the
-/// `parent` attribute of each S7 class. An S3 parent is an `S7_S3_class`, a
-/// list with the class vector in its `class` element.
+/// The parent chain starts at the S7 class of the object (see [s7_class]) and
+/// follows the `parent` attribute of each S7 class. An S3 parent is an
+/// `S7_S3_class`, a list with the class vector in its `class` element.
 fn s7_s3_parent_class(x: SEXP) -> Option<RObject> {
     let mut class = s7_class(x)?;
     while r_inherits(class.sexp, "S7_class") {
@@ -2995,6 +3003,35 @@ mod tests {
     }
 
     #[test]
+    fn test_s7_inspection_does_not_evaluate_calls() {
+        r_task(|| {
+            if !package_is_installed("S7") {
+                return;
+            }
+
+            let x = harp::parse_eval_global(
+                r#"local({
+                    Tagged <- S7::new_class("Tagged", parent = S7::class_call,
+                        properties = list(tag = S7::class_character))
+                    Tagged(quote(options(ark.test.s7.evaluated = TRUE)), tag = "abc")
+                })"#,
+            )
+            .unwrap();
+
+            let names = s7_property_names(x.sexp);
+            let tag = s7_property_value(x.sexp, "tag");
+            let evaluated: bool =
+                harp::parse_eval_global("isTRUE(getOption('ark.test.s7.evaluated'))")
+                    .unwrap()
+                    .try_into()
+                    .unwrap();
+            assert!(!evaluated);
+            assert_eq!(names, vec!["tag"]);
+            assert_eq!(String::try_from(tag).unwrap(), "abc");
+        })
+    }
+
+    #[test]
     fn test_s7_inspection_does_not_load_s7() {
         r_task(|| {
             if !package_is_installed("S7") {
@@ -3029,6 +3066,7 @@ mod tests {
             let path = vec![String::from("x")];
             let fields = PositronVariable::inspect(env.clone(), &path).unwrap();
             assert_eq!(fields[0].display_name, ".data");
+            assert_eq!(fields[1].display_name, "tag");
             let path = vec![String::from("x"), fields[0].access_key.clone()];
             PositronVariable::inspect(env.clone(), &path).unwrap();
             assert!(!is_loaded());

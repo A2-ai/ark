@@ -322,6 +322,12 @@ impl DummyFrontend {
         id
     }
 
+    /// Sends a Jupyter message on the Stdin socket with `parent` as its
+    /// parent header, like a frontend replying to a specific request
+    pub fn send_stdin_with_parent<T: ProtocolMessage>(&self, msg: T, parent: JupyterHeader) {
+        self.send_stdin_reply_to(&parent, msg);
+    }
+
     fn send<T: ProtocolMessage>(socket: &Socket, session: &Session, msg: T) -> String {
         let message = JupyterMessage::create(msg, None, session);
         let id = message.header.msg_id.clone();

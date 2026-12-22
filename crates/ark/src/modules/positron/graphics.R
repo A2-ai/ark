@@ -64,6 +64,35 @@ setHook("before.grid.newpage", action = "replace", function(...) {
     # Now return back to Rust to modify the wrapped callbacks directly
 }
 
+#' Replay the Ark device's display list after a Plots pane resize
+#'
+#' The replay makes base graphics recompute its state (such as `par("din")`)
+#' for the new device size. Ark runs this at an idle prompt, not because the
+#' user ran something, so all output, messages, and warnings are discarded.
+#' This includes `GEplayDisplayList()`'s own "display list redraw incomplete"
+#' warning, which R would otherwise print after the user's next command.
+#'
+#' @export
+.ps.graphics.replay_quietly <- function() {
+    # `GEplayDisplayList()` restores the current device only when the replay
+    # finishes. On an R error it leaves the Ark device current, so restore the
+    # previous device here on every exit path.
+    old_device <- grDevices::dev.cur()
+    on.exit(
+        if (old_device %in% grDevices::dev.list()) {
+            invisible(grDevices::dev.set(old_device))
+        },
+        add = TRUE
+    )
+
+    utils::capture.output(
+        suppressMessages(suppressWarnings(
+            .ps.Call("ps_graphics_play_display_list")
+        ))
+    )
+    invisible(NULL)
+}
+
 #' @export
 .ps.graphics.register_as_interactive <- function() {
     # Set ourselves as a known interactive device.
@@ -100,7 +129,8 @@ current_plot_id <- function() {
     width,
     height,
     pixel_ratio,
-    format
+    format,
+    unit = "pixels"
 ) {
     path <- render_path(id, format)
     recording <- get_recording(id)
@@ -113,7 +143,7 @@ current_plot_id <- function() {
     }
 
     # Replay the plot with the specified device.
-    with_graphics_device(path, width, height, pixel_ratio, format, {
+    with_graphics_device(path, width, height, pixel_ratio, format, unit, {
         suppressWarnings(grDevices::replayPlot(recording))
     })
 
@@ -121,29 +151,53 @@ current_plot_id <- function() {
     invisible(path)
 }
 
+#' Whether a render error means the plot doesn't fit the device
+#'
+#' During a replay, R's size checks (e.g. "figure margins too large") don't
+#' error. They mark the graphics state invalid, so the next drawing call fails
+#' with "invalid graphics state". Those checks in `GNewPlot()` are the only
+#' thing that invalidates a started plot, so the message reliably means "doesn't
+#' fit". R's C code translates it through the grDevices catalog, which has no
+#' translation for it today, so we check that catalog in case one is added.
+#'
+#' @export
+.ps.graphics.is_too_small_message <- function(message) {
+    target <- "invalid graphics state"
+    message %in% c(target, gettext(target, domain = "grDevices"))
+}
+
 #' Run an expression with the specificed device activated.
 #'
 #' The device is guaranteed to close after the expression has run.
 #'
 #' @param path The file path to render output to.
-#' @param width The plot width, in pixels.
-#' @param height The plot height, in pixels.
+#' @param width The plot width, in `unit`.
+#' @param height The plot height, in `unit`.
 #' @param pixel_ratio The device pixel ratio (e.g. 1 for standard displays, 2
 #'   for retina displays)
 #' @param format The output format (and therefore graphics device) to use.
 #'   One of: `"png"`, `"svg"`, `"pdf"`, `"jpeg"`, or `"tiff"`.
+#' @param unit The unit of `width` and `height`: `"pixels"` or `"inches"`.
+#'   Inches are only valid for the vector formats `"svg"` and `"pdf"`.
 with_graphics_device <- function(
     path,
     width,
     height,
     pixel_ratio,
     format,
+    unit,
     expr
 ) {
     # Store handle to current device (i.e. us)
     old_dev <- grDevices::dev.cur()
 
-    args <- finalize_device_arguments(format, width, height, pixel_ratio)
+    args <- finalize_device_arguments(
+        format,
+        width,
+        height,
+        pixel_ratio,
+        unit
+    )
     width <- args$width
     height <- args$height
     res <- args$res
@@ -369,7 +423,26 @@ device_tiff <- function(filename, width, height, res) {
     }
 }
 
-finalize_device_arguments <- function(format, width, height, pixel_ratio) {
+finalize_device_arguments <- function(
+    format,
+    width,
+    height,
+    pixel_ratio,
+    unit = "pixels"
+) {
+    if (identical(unit, "inches")) {
+        if (format == "svg" || format == "pdf") {
+            # The size is already in the inches these devices expect, and is
+            # exact: `pixel_ratio` must not scale the page.
+            return(list(res = NULL, width = width, height = height))
+        }
+
+        stop(sprintf(
+            "Sizes in inches are only supported for vector formats, not `%s`.",
+            format
+        ))
+    }
+
     if (format == "png" || format == "jpeg" || format == "tiff") {
         # These devices require `width` and `height` in pixels, which is what
         # they are provided in already. For pixel based devices, all relevant
@@ -411,11 +484,11 @@ finalize_device_arguments <- function(format, width, height, pixel_ratio) {
     stop("Internal error: Unknown plot `format`.")
 }
 
-#' Default OS resolution in PPI (pixels per inch)
+#' Default screen resolution in PPI (pixels per inch)
 #'
-#' Thomas thinks these are "more correct than any other numbers." Specifically,
-#' macOS uses 96 DPI for its internal scaling, but this is user definable on
-#' Windows.
+#' 96 on all platforms, which is the logical screen DPI at 100% display scaling
+#' and matches RStudio. High-DPI displays are handled separately through
+#' `pixel_ratio`.
 #'
 #' This corresponds to a scaling factor that tries to make things that appear
 #' "on screen" be as close to the size in which they are actually printed at,

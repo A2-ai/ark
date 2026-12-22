@@ -56,11 +56,11 @@ We prefer using the ragg device if it is available, as it is cheaper and has bet
 
 # Device interactivity
 
-Certain plotting functions like `stats:::plot.lm()` or `demo(graphics)` will draw multiple plots in a row, pausing for the user to hit enter before advancing to the next page. This requires a few things to work properly:
+Certain plotting functions like `stats:::plot.lm()` or `demo(graphics)` will draw multiple plots in a row, pausing for the user to hit enter before advancing to the next page. In console and background sessions, this requires a few things to work properly:
 
 -   Internally, `ARK_GRAPHICS_DEVICE_NAME` is set to `".ark.graphics.device"`, which matches the name of a function we expose named `.ark.graphics.device()`, which is in charge of creating a new Ark graphics device and is findable by `get0(".ark.graphics.device", globalenv(), inherits = TRUE)`.
 
--   `grDevices::deviceIsInteractive(ARK_GRAPHICS_DEVICE_NAME)` must be called during startup to "register" ourselves as a known interactive graphics device.
+-   `grDevices::deviceIsInteractive(ARK_GRAPHICS_DEVICE_NAME)` must be called during startup to "register" ourselves as a known interactive graphics device. `init_graphics_device()` does this, except in notebook mode (see below).
 
 -   `options(device = ARK_GRAPHICS_DEVICE_NAME)` must be called during startup so that:
 
@@ -70,7 +70,7 @@ Certain plotting functions like `stats:::plot.lm()` or `demo(graphics)` will dra
 
 -   When we send Positron a notification about a new plot, we *also* send along an initial version of that plot to show the user. Even if our dimensions are wrong, this allows Positron to show the user a plot after each `Enter` keypress, where ark is otherwise paused waiting for the user to do something and cannot handle a render request.
 
-With all of that in place:
+With all of that in place, in console and background sessions:
 
 -   `grDevices::dev.interactive(orNone = TRUE)` should always return `TRUE`, even in a fresh session when the current device is technically `"null device"`.
 
@@ -78,7 +78,40 @@ With all of that in place:
 
     -   This is used in the default value of the `ask` argument of `stats:::plot.lm()` and by the time `ask` is evaluated our device has been created so this returns `TRUE` there as intended.
 
+In notebook mode (Jupyter notebooks and Quarto inline output), we do not register the device as interactive. A notebook frontend has no good way to answer the "Hit <Return> to see next plot" prompt, so the user would only see the last page (posit-dev/positron#14534). This matches IRkernel, which also uses a non-interactive device. As a result, in notebook mode:
+
+-   `grDevices::dev.interactive()` and `grDevices::dev.interactive(orNone = TRUE)` return `FALSE`, even after the first plot.
+
+-   `stats:::plot.lm()` and similar functions draw every page without a prompt, and each page is sent to the frontend as its own `display_data` message.
+
 Note that with this approach, a motivated user can still set `options(device = "quartz")` in their `.Rprofile` if they'd like to use their own default graphics device rather than the one that comes with ark / Positron.
+
+# Locator
+
+`graphics::locator()`, `graphics::identify()`, and `grid::grid.locator()` ask the user to click on the plot. R gets each click from the device's `locator` callback, `callback_locator()`. It is not wrapped: the png and ragg devices we wrap have no usable locator. In console sessions we set `haveLocator` to 2, so `dev.capabilities("locator")` reports `TRUE`. In notebook sessions we set it to 1 ("no").
+
+For each click, `DeviceContext::locate()`:
+
+-   Sends the current page to the frontend, with `process_changes_before_input()`. A `locator()` call in the same request as `plot()` runs before the end-of-request flush, so without this the frontend would not have the plot yet. A blank page, for example after `plot.new()` or `grid::grid.newpage()` with nothing drawn yet, is sent as well, so there is a plot to click on. If the page still has no plot comm, for example because `dev.hold()` hides it, `locator()` returns as if the user finished.
+
+-   Sends a pre-render of the page at the device size, the size `dev.size()` reports. The frontend shows this image while the user clicks, so a click maps to the device the same way it maps to the image. The pre-render is skipped when the frontend already got one of this page at the device size earlier in the same execute request, for example from the flush above. A render request from the frontend clears this, because the frontend may then show that render instead. If the pre-render fails, `locator()` returns as if the user finished: the frontend takes clicks only on an image of the device size, and it can't ask for one while R waits.
+
+-   Sends a blocking `locate_plot_point` request on the UI comm with the plot comm ID and the size of the image it sent, and waits for the reply on the stdin socket. The image travels on IOPub and the request on stdin, so the request can arrive first. The frontend takes clicks only once it shows a loaded image of that size, so a click on an older image, for example one rendered at another size, can't be read against the device.
+
+The reply is the clicked point as fractions of the plot image, `x` from 0 at the left edge to 1 at the right edge and `y` from 0 at the top edge to 1 at the bottom edge, or `null` when the user finishes. Fractions keep the reply independent of the size and pixel ratio of the image. `callback_locator()` converts them to device coordinates with the device bounds:
+
+```
+x = left + fraction_x * (right - left)
+y = top  + fraction_y * (bottom - top)
+```
+
+`top` is the device coordinate of the top edge, so this is correct for devices whose y axis points up and for devices whose y axis points down. A `null` reply makes the callback return `FALSE`, which ends `locator()` with the points clicked so far.
+
+Points and lines that `locator(type = "p")` draws between clicks, and the labels that `identify()` draws, do not show in the Plots pane until the call returns. R adds the `locator()` call to the display list only when the call returns, so a recording made between clicks does not have them, and a render of it would only repeat the image the frontend already shows. So `locate()` does not send the page on the second and later clicks of one `locator()` call, and the points arrive with the next update after `locator()` returns. To tell the clicks of one call apart from a new call, `locate()` keeps the display list length from its last click: the display list grows when `locator()` returns, so the same length means the same call. `identify()` draws its labels in mode 2 (graphical input), not in drawing mode. After each label it switches to mode 0 and back to 2, and it does that only when it drew a label. So `hook_mode()` treats a switch from 0 back to 2 between the clicks of one call as a change, and the page is sent with the labels after `identify()` returns, also when the user ends it with Finish.
+
+If the user interrupts while R waits for a click, the callback raises the interrupt itself, because `locator()` would otherwise return normally and the rest of the expression would run. It waits for the interrupt handler to mark the interrupt pending first, so the interrupt is raised once. An interrupt that arrives while R prepares the request finds no request to cancel. R renders the page in a top-level context, which would take the interrupt and clear it, so `locate()` suspends interrupts while it prepares the page. Afterwards, a pending interrupt ends `locator()` before the request is sent. R's `select()` wrapper turns interrupts on while it waits, so a render that waits there, for example in `Sys.sleep()`, can still take the interrupt.
+
+In notebook sessions, and in console sessions without a UI comm, there is no Plots pane to click on, so `locator()` returns `NULL` at once. It also returns `NULL` at once while the display list is replayed after a resize, for example from `recordGraphics()`: the frontend waits for the resize to finish, so R must not wait for a click.
 
 # Structures and terminology
 

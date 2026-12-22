@@ -13,11 +13,13 @@
 use std::path::Path;
 use std::rc::Rc;
 
+use harp::raii::RLocalInterruptsSuspended;
 use stdext::DebugRefCell;
 
 use super::*;
 use crate::dap::dap_notebook;
 use crate::data_explorer::r_data_explorer::POSITRON_DATA_EXPLORER_MIME;
+use crate::global_options::apply_global_options;
 use crate::object_explorer::r_object_explorer::inline_explorer_title;
 use crate::object_explorer::r_object_explorer::POSITRON_OBJECT_EXPLORER_MIME;
 use crate::panic;
@@ -410,6 +412,7 @@ impl Console {
         dap: Arc<Mutex<Dap>>,
         session_mode: SessionMode,
         default_repos: DefaultRepos,
+        global_options: Vec<(String, serde_json::Value)>,
         console_notification_rx: AsyncUnboundedReceiver<ConsoleNotification>,
     ) {
         // Set the main thread ID.
@@ -501,6 +504,11 @@ impl Console {
             // Initialize harp (after routine registration)
             harp::initialize();
 
+            // Set R options passed with `--global-options` (after harp init). This
+            // runs before the site and user `.Rprofile` so that options set
+            // there take precedence.
+            apply_global_options(global_options);
+
             // Optionally run a frontend specified R startup script (after harp init)
             if let Some(file) = &startup_file {
                 harp::source(file)
@@ -567,7 +575,7 @@ impl Console {
 
         // R-side graphics device initialization. The `DeviceContext`
         // itself is already created as part of `Console::new()`.
-        graphics_device::init_graphics_device();
+        graphics_device::init_graphics_device(console.session_mode);
 
         // Now that R has started and libr and ark have fully initialized, run site and user
         // level R profiles, in that order
@@ -1584,17 +1592,18 @@ impl Console {
                 // Push execution context to graphics device for plot attribution
                 // and optional sizing overrides from Quarto.
                 let code_location = exec_req.code_location().log_err().flatten();
-                let (render_settings, intrinsic_size) = exec_req
+                let (render_settings, intrinsic_size, fig_size) = exec_req
                     .positron
                     .as_ref()
                     .map(graphics_device::compute_plot_overrides)
-                    .unwrap_or((None, None));
+                    .unwrap_or_default();
                 self.graphics_on_execute_request(
                     originator.header.msg_id.clone(),
                     exec_req.code.clone(),
                     code_location,
                     render_settings,
                     intrinsic_size,
+                    fig_size,
                 );
 
                 input
@@ -1722,6 +1731,15 @@ impl Console {
         let autoprint = std::mem::take(&mut self.autoprint_output);
         if !autoprint.is_empty() {
             self.emit_stdout(autoprint);
+        }
+
+        // Send pending plot changes before the prompt. The request is still
+        // active, so they are parented to it.
+        // A top-level render can consume an interrupt before StdIn has a
+        // request to cancel. Keep it pending for request_input() below.
+        {
+            let _interrupts = RLocalInterruptsSuspended::new(true);
+            self.graphics_on_input_request();
         }
 
         // Send request to frontend. We'll wait for an `input_reply`
@@ -2273,13 +2291,13 @@ impl Console {
         }
     }
 
-    // Hitting this means a SINGLE line from the user was longer than the buffer size (>4000 characters)
     fn nul_input_error() -> amalthea::Error {
         Error::InvalidConsoleInput(String::from(
             "Can't pass console input on to R, it contains a NUL character.",
         ))
     }
 
+    // Hitting this means a SINGLE line from the user was longer than the buffer size (>4000 characters)
     fn buffer_overflow_error() -> amalthea::Error {
         Error::InvalidConsoleInput(String::from(
             "Can't pass console input on to R, a single line exceeds R's internal console buffer size."
@@ -2843,6 +2861,22 @@ pub extern "C-unwind" fn r_read_console(
     // Propagate an EOF event (e.g. from a Shutdown request). We need to exit
     // from all consoles on the stack to let R shut down with an `exit()`.
     if console.read_console_shutdown.get() {
+        return 0;
+    }
+
+    // Replaying the display list after a Plots pane resize runs R code at an
+    // idle prompt (`recordGraphics()`, grid `makeContent()` methods). If that
+    // code opens a nested prompt, for example with `browser()` or a breakpoint,
+    // return EOF so the nested REPL exits without waiting for input that the
+    // user never asked to give. `R_Interactive` is off during the replay, but
+    // that doesn't stop `browser()`.
+    //
+    // We return EOF rather than a `c` command because the nested REPL runs
+    // while the top-level REPL is waiting in `ReadConsole()`. R's REPLs share
+    // the `R_ConsoleIob` parse buffer, and a browser command stays in it, so
+    // the top-level REPL would then evaluate `c` before the user's next input.
+    // On EOF, R's REPL returns before it writes to that buffer.
+    if console.device_context().is_replaying() {
         return 0;
     }
 

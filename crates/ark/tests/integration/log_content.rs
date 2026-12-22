@@ -333,3 +333,17 @@ fn test_log_holds_no_file_dialog_request() {
     let logs = ark_test::captured_logs();
     assert_no_leaks(&logs, &[DIR]);
 }
+
+#[test]
+fn test_rejected_global_options_do_not_log_values() {
+    install_captures();
+    for json in [
+        r#"["option-marker"]"#,
+        r#"{"example":{"value":"option-marker"}}"#,
+    ] {
+        assert!(ark::global_options::parse_global_options(json).is_empty());
+    }
+    let logs = ark_test::captured_logs();
+    assert_logged(&logs, &["Ignoring", "--global-options"]);
+    assert_no_leaks(&logs, &["option-marker"]);
+}

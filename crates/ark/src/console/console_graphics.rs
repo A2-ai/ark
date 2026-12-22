@@ -7,10 +7,11 @@
 use std::rc::Rc;
 
 use amalthea::comm::plot_comm::IntrinsicSize;
-use amalthea::comm::plot_comm::PlotRenderSettings;
 use amalthea::wire::execute_request::CodeLocation;
 
 use crate::console::Console;
+use crate::plots::graphics_device::FigSize;
+use crate::plots::graphics_device::RenderSettings;
 
 impl Console {
     /// Push execution context to the graphics device when an execute request starts.
@@ -22,8 +23,9 @@ impl Console {
         execution_id: String,
         code: String,
         code_location: Option<CodeLocation>,
-        render_settings: Option<PlotRenderSettings>,
+        render_settings: Option<RenderSettings>,
         intrinsic_size: Option<IntrinsicSize>,
+        fig_size: FigSize,
     ) {
         self.device_context().set_execution_context(
             execution_id,
@@ -31,7 +33,16 @@ impl Console {
             code_location,
             render_settings,
             intrinsic_size,
+            fig_size,
         );
+    }
+
+    /// Process pending graphics changes before R waits for user input, for
+    /// example from `readline()` or `menu()`, so the frontend shows the plot the
+    /// user is being asked about. In Notebook mode this also runs before a
+    /// `browser()` prompt that is routed to stdin.
+    pub(super) fn graphics_on_input_request(&self) {
+        Rc::clone(self.device_context()).process_changes_before_input(self);
     }
 
     /// Process pending graphics changes after an execute request completes.

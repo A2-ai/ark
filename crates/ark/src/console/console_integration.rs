@@ -9,6 +9,7 @@
 
 use std::rc::Rc;
 
+use amalthea::comm::ui_comm::UiFrontendReply;
 use amalthea::log_content::json_rpc_method;
 use amalthea::log_content::Content;
 use crossbeam::channel::RecvTimeoutError;
@@ -21,6 +22,7 @@ use crate::data_explorer::r_data_explorer::RDataExplorer;
 use crate::data_explorer::r_data_explorer::DATA_EXPLORER_COMM_NAME;
 use crate::object_explorer::r_object_explorer::RObjectExplorer;
 use crate::object_explorer::r_object_explorer::OBJECT_EXPLORER_COMM_NAME;
+use crate::signals::interrupts_pending;
 
 /// UI comm integration.
 impl Console {
@@ -312,10 +314,44 @@ impl UiCommRef<'_> {
         &self,
         request: UiFrontendRequest,
     ) -> anyhow::Result<FrontendCallOutcome> {
-        let method = frontend_method(&request);
+        Ok(match self.send_frontend_request(&request)? {
+            Some(result) => {
+                // Deserialize to Rust first to verify the OpenRPC contract.
+                // Errors are propagated to R. The parser takes the value, so
+                // it gets a copy that we can convert to R afterwards.
+                parse_frontend_reply(result.clone(), &request)?;
+
+                // Now deserialize to an R object
+                FrontendCallOutcome::Reply(RObject::try_from(result)?)
+            },
+            None => FrontendCallOutcome::Interrupted,
+        })
+    }
+
+    /// Calls a frontend method and returns the typed reply. `Ok(None)` means
+    /// an interrupt cancelled the request. `Err` covers a missing active
+    /// request, a JSON-RPC error reply, and a reply that fails the OpenRPC
+    /// contract.
+    pub(crate) fn call_frontend_method_typed(
+        &self,
+        request: UiFrontendRequest,
+    ) -> anyhow::Result<Option<UiFrontendReply>> {
+        let Some(result) = self.send_frontend_request(&request)? else {
+            return Ok(None);
+        };
+        Ok(Some(parse_frontend_reply(result, &request)?))
+    }
+
+    /// Sends `request` to the frontend and blocks for the reply. Returns the
+    /// raw JSON result, or `None` if an interrupt cancelled the request.
+    fn send_frontend_request(
+        &self,
+        request: &UiFrontendRequest,
+    ) -> anyhow::Result<Option<serde_json::Value>> {
+        let method = frontend_method(request);
         log::trace!(
             "Calling frontend method `{method}`, params {}",
-            Content(&request)
+            Content(request)
         );
 
         let (reply_tx, reply_rx) = bounded(1);
@@ -333,7 +369,7 @@ impl UiCommRef<'_> {
         // already have reached StdIn, which then can't end this request.
         // The call is interrupted without asking the frontend.
         if interrupts_pending() {
-            return Ok(FrontendCallOutcome::Interrupted);
+            return Ok(None);
         }
 
         // Forward request directly to the stdin channel. StdIn sends the
@@ -358,7 +394,7 @@ impl UiCommRef<'_> {
                     if interrupts_pending() {
                         log::trace!("Frontend method `{method}` interrupted");
                         drop(cancel_tx);
-                        return Ok(FrontendCallOutcome::Interrupted);
+                        return Ok(None);
                     }
                 },
                 Err(RecvTimeoutError::Disconnected) => {
@@ -377,20 +413,7 @@ impl UiCommRef<'_> {
 
         match reply {
             StdInRpcReply::Reply(reply) => match reply {
-                JsonRpcReply::Result(reply) => {
-                    // Deserialize to Rust first to verify the OpenRPC contract.
-                    // Errors are propagated to R.
-                    // This error is returned to R, not logged, and keeps the
-                    // details of the request and the parse error.
-                    if let Err(err) = ui_frontend_reply_from_value(reply.result.clone(), &request) {
-                        return Err(anyhow!(
-                            "Can't deserialize RPC reply for {request:?}:\n{err:?}"
-                        ));
-                    }
-
-                    // Now deserialize to an R object
-                    Ok(FrontendCallOutcome::Reply(RObject::try_from(reply.result)?))
-                },
+                JsonRpcReply::Result(reply) => Ok(Some(reply.result)),
                 JsonRpcReply::Error(reply) => {
                     let message = reply.error.message;
 
@@ -400,7 +423,7 @@ impl UiCommRef<'_> {
                     ))
                 },
             },
-            StdInRpcReply::Interrupt => Ok(FrontendCallOutcome::Interrupted),
+            StdInRpcReply::Interrupt => Ok(None),
         }
     }
 }
@@ -416,4 +439,14 @@ fn frontend_method(request: &UiFrontendRequest) -> String {
         .ok()
         .and_then(|value| json_rpc_method(&value).map(String::from))
         .unwrap_or_default()
+}
+
+/// Parses the JSON result of `request` into its typed reply, which checks it
+/// against the OpenRPC contract.
+fn parse_frontend_reply(
+    result: serde_json::Value,
+    request: &UiFrontendRequest,
+) -> anyhow::Result<UiFrontendReply> {
+    ui_frontend_reply_from_value(result, request)
+        .map_err(|err| anyhow!("Can't deserialize RPC reply for {request:?}:\n{err:?}"))
 }

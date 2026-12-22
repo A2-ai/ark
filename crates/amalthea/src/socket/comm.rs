@@ -13,6 +13,7 @@ use serde::Serialize;
 use stdext::result::ResultExt;
 
 use crate::comm::base_comm::json_rpc_error;
+use crate::comm::base_comm::json_rpc_error_code;
 use crate::comm::base_comm::JsonRpcErrorCode;
 use crate::comm::comm_channel::CommMsg;
 use crate::log_content::json_rpc_method;
@@ -195,7 +196,7 @@ impl CommSocket {
                             "Failed to process {} request: {err} (request: {data:})",
                             self.comm_name
                         );
-                        json_rpc_error(JsonRpcErrorCode::InternalError, message)
+                        json_rpc_error(json_rpc_error_code(&err), message)
                     },
                 }
             },
