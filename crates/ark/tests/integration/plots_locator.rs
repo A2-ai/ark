@@ -604,8 +604,9 @@ fn test_grid_locator() {
     let frontend = DummyArkFrontend::lock();
     let ui_comm_id = open_ui_comm_with_pane(&frontend);
 
+    // Quartz needs a visible mark to produce a PNG for the frontend.
     let code =
-        "grid::grid.newpage(); p <- grid::grid.locator('npc'); cat(as.numeric(p$x), as.numeric(p$y))";
+        "grid::grid.newpage(); grid::grid.rect(); p <- grid::grid.locator('npc'); cat(as.numeric(p$x), as.numeric(p$y))";
     let stdout = locate_quarter_point(&frontend, &ui_comm_id, code);
 
     assert_numbers(&stdout, &[0.25, 0.75]);

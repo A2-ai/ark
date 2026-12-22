@@ -13,6 +13,7 @@ use amalthea::comm::variables_comm::ClipboardFormatFormat;
 use amalthea::comm::variables_comm::Variable;
 use amalthea::comm::variables_comm::VariableKind;
 use anyhow::anyhow;
+use harp::call::r_expr_quote;
 use harp::call::RArgument;
 use harp::environment::r_ns_env;
 use harp::environment::Binding;
@@ -2031,11 +2032,14 @@ fn s7_property_specs(x: SEXP) -> Option<RObject> {
 /// both, and only reads attributes, so it runs no user code. Resolving the
 /// reference reads a variable S7 assigned in it, so it loads no package.
 ///
-/// If S7 isn't loaded, the class is read from the attributes only, which
-/// resolving the class reference without loading the namespace.
+/// If S7 isn't loaded, resolve the class from the attributes directly.
+/// With S7 loaded, quote the object because it may itself be an R call.
 fn s7_class(x: SEXP) -> Option<RObject> {
     let class = if s7_is_loaded() {
-        RFunction::new("S7", "S7_class").add(x).call().log_err()?
+        RFunction::new("S7", "S7_class")
+            .add(r_expr_quote(x))
+            .call()
+            .log_err()?
     } else {
         let object = RObject::view(x);
         if let Some(reference) = object.get_attribute("_S7_class") {
@@ -2073,7 +2077,7 @@ fn s7_property_is_dynamic(spec: &RObject) -> bool {
 fn s7_property_value(x: SEXP, name: &str) -> RObject {
     let value = if s7_is_loaded() {
         RFunction::new("S7", "prop")
-            .add(x)
+            .add(r_expr_quote(x))
             .add(name)
             .call()
             .log_err()
@@ -2995,6 +2999,34 @@ mod tests {
                 .try_into()
                 .unwrap();
             assert!(identical);
+        })
+    }
+
+    #[test]
+    fn test_s7_inspection_does_not_evaluate_calls() {
+        r_task(|| {
+            if !package_is_installed("S7") {
+                return;
+            }
+
+            let x = harp::parse_eval_global(
+                r#"local({
+                    Tagged <- S7::new_class("Tagged", parent = S7::class_call,
+                        properties = list(tag = S7::class_character))
+                    Tagged(quote(options(ark.s7.evaluated = TRUE)), tag = "abc")
+                })"#,
+            )
+            .unwrap();
+
+            let names = s7_property_names(x.sexp);
+            let tag = s7_property_value(x.sexp, "tag");
+            let evaluated: bool = harp::parse_eval_global("isTRUE(getOption('ark.s7.evaluated'))")
+                .unwrap()
+                .try_into()
+                .unwrap();
+            assert!(!evaluated);
+            assert_eq!(names, vec!["tag"]);
+            assert_eq!(String::try_from(tag).unwrap(), "abc");
         })
     }
 

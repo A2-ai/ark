@@ -2291,13 +2291,13 @@ impl Console {
         }
     }
 
-    // Hitting this means a SINGLE line from the user was longer than the buffer size (>4000 characters)
     fn nul_input_error() -> amalthea::Error {
         Error::InvalidConsoleInput(String::from(
             "Can't pass console input on to R, it contains a NUL character.",
         ))
     }
 
+    // Hitting this means a SINGLE line from the user was longer than the buffer size (>4000 characters)
     fn buffer_overflow_error() -> amalthea::Error {
         Error::InvalidConsoleInput(String::from(
             "Can't pass console input on to R, a single line exceeds R's internal console buffer size."
