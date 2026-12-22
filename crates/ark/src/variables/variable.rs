@@ -3013,17 +3013,18 @@ mod tests {
                 r#"local({
                     Tagged <- S7::new_class("Tagged", parent = S7::class_call,
                         properties = list(tag = S7::class_character))
-                    Tagged(quote(options(ark.s7.evaluated = TRUE)), tag = "abc")
+                    Tagged(quote(options(ark.test.s7.evaluated = TRUE)), tag = "abc")
                 })"#,
             )
             .unwrap();
 
             let names = s7_property_names(x.sexp);
             let tag = s7_property_value(x.sexp, "tag");
-            let evaluated: bool = harp::parse_eval_global("isTRUE(getOption('ark.s7.evaluated'))")
-                .unwrap()
-                .try_into()
-                .unwrap();
+            let evaluated: bool =
+                harp::parse_eval_global("isTRUE(getOption('ark.test.s7.evaluated'))")
+                    .unwrap()
+                    .try_into()
+                    .unwrap();
             assert!(!evaluated);
             assert_eq!(names, vec!["tag"]);
             assert_eq!(String::try_from(tag).unwrap(), "abc");
