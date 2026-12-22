@@ -1,22 +1,20 @@
+use amalthea::comm::base_comm::JsonRpcErrorCode;
 use amalthea::comm::plot_comm::PlotBackendReply;
+use amalthea::comm::plot_comm::PlotSize;
 use amalthea::fixtures::dummy_frontend::ExecuteRequestOptions;
 use amalthea::wire::execute_request::ExecuteRequestPositron;
 use amalthea::wire::execute_request::JupyterPositronLocation;
 use amalthea::wire::execute_request::JupyterPositronPosition;
 use amalthea::wire::execute_request::JupyterPositronRange;
+use amalthea::wire::jupyter_message::Message;
+use amalthea::wire::status::ExecutionState;
 use ark_test::comm::RECV_TIMEOUT;
 use ark_test::DummyArkFrontend;
 use ark_test::SourceFile;
 use base64::prelude::*;
 
-/// Default DPI for the current OS, matching the constant in graphics_device.rs.
-fn default_dpi() -> f64 {
-    if cfg!(target_os = "macos") {
-        96.0
-    } else {
-        72.0
-    }
-}
+/// Default DPI, matching the constant in graphics_device.rs.
+const DEFAULT_DPI: f64 = 96.0;
 
 /// Extract pixel dimensions (width, height) from base64-encoded PNG data.
 fn png_dimensions(base64_data: &str) -> (u32, u32) {
@@ -589,8 +587,8 @@ fn test_plot_source_context_stacking() {
 /// Plots created by `source()` retain the file origin while `dev.hold()`
 /// defers processing until after `source()` returns.
 ///
-/// `has_changes` remains true while the hold is active, so each new page must
-/// capture its origin without relying on a false-to-true transition.
+/// Pages keep their unsent changes while the hold is active, so origin capture
+/// can't wait for a page to go from no changes to changes.
 #[test]
 fn test_plot_origin_survives_hold_across_source() {
     let frontend = DummyArkFrontend::lock();
@@ -693,10 +691,9 @@ fn test_plot_with_fig_size_metadata() {
         .expect("display_data should contain image/png");
     let (width, height) = png_dimensions(png_data);
 
-    let dpi = default_dpi();
     // 5 inches * DPI, 4 inches * DPI
-    assert_eq!(width, (5.0 * dpi).round() as u32);
-    assert_eq!(height, (4.0 * dpi).round() as u32);
+    assert_eq!(width, (5.0 * DEFAULT_DPI).round() as u32);
+    assert_eq!(height, (4.0 * DEFAULT_DPI).round() as u32);
 
     frontend.recv_iopub_idle();
     frontend.recv_shell_execute_reply();
@@ -728,10 +725,9 @@ fn test_plot_with_lone_fig_width_metadata() {
         .expect("display_data should contain image/png");
     let (width, height) = png_dimensions(png_data);
 
-    let dpi = default_dpi();
     // 2 inches * DPI, 5 inches (default) * DPI
-    assert_eq!(width, (2.0 * dpi).round() as u32);
-    assert_eq!(height, (5.0 * dpi).round() as u32);
+    assert_eq!(width, (2.0 * DEFAULT_DPI).round() as u32);
+    assert_eq!(height, (5.0 * DEFAULT_DPI).round() as u32);
 
     frontend.recv_iopub_idle();
     frontend.recv_shell_execute_reply();
@@ -763,10 +759,9 @@ fn test_plot_with_lone_fig_height_metadata() {
         .expect("display_data should contain image/png");
     let (width, height) = png_dimensions(png_data);
 
-    let dpi = default_dpi();
     // 7 inches (default) * DPI, 2 inches * DPI
-    assert_eq!(width, (7.0 * dpi).round() as u32);
-    assert_eq!(height, (2.0 * dpi).round() as u32);
+    assert_eq!(width, (7.0 * DEFAULT_DPI).round() as u32);
+    assert_eq!(height, (2.0 * DEFAULT_DPI).round() as u32);
 
     frontend.recv_iopub_idle();
     frontend.recv_shell_execute_reply();
@@ -797,9 +792,8 @@ fn test_plot_with_pixel_ratio_reports_logical_size_in_metadata() {
         .expect("display_data should contain image/png");
     let (width, height) = png_dimensions(png_data);
 
-    let dpi = default_dpi();
-    let logical_width = (4.0 * dpi).round() as u32;
-    let logical_height = (3.0 * dpi).round() as u32;
+    let logical_width = (4.0 * DEFAULT_DPI).round() as u32;
+    let logical_height = (3.0 * DEFAULT_DPI).round() as u32;
 
     // A 2x pixel ratio doubles the PNG's physical dimensions.
     assert_eq!(width, logical_width * 2);
@@ -832,8 +826,321 @@ fn test_render_intrinsic_size_uses_high_dpi() {
         ..ExecuteRequestOptions::default()
     });
 
-    // In dynamic mode the plot arrives as a `positron.plot` comm open. Drain
-    // IOPub until we've seen both the plot comm and the idle status.
+    let plot_comm_id = recv_plot_comm_open(&frontend);
+
+    // Render at intrinsic size (size = null), as the plot pane does when the
+    // intrinsic sizing policy is selected. Use pixel_ratio 1 (a non-HiDPI
+    // display) to expose the low-resolution bug.
+    let reply = render_plot(
+        &frontend,
+        &plot_comm_id,
+        serde_json::json!({
+            "size": null, "pixel_ratio": 1.0, "format": "png"
+        }),
+    );
+
+    let reply: PlotBackendReply = serde_json::from_value(reply).unwrap();
+    let PlotBackendReply::RenderReply(result) = reply else {
+        panic!("Expected RenderReply, got {reply:?}");
+    };
+    let (width, height) = png_dimensions(&result.data);
+
+    // 4x2 inches at the intrinsic render DPI (192), independent of the base
+    // screen DPI. Before the fix this rendered at 384x192 (4x2 in at 96 DPI).
+    assert_eq!((width, height), (768, 384));
+}
+
+/// Extract the `/MediaBox` numbers from base64-encoded PDF data.
+fn pdf_media_box(base64_data: &str) -> Vec<f64> {
+    let bytes = BASE64_STANDARD
+        .decode(base64_data)
+        .or_else(|_| BASE64_STANDARD_NO_PAD.decode(base64_data))
+        .expect("Failed to decode base64 PDF data");
+    let text = String::from_utf8_lossy(&bytes);
+    let start = text.find("/MediaBox").expect("PDF has a /MediaBox");
+    let rest = &text[start + "/MediaBox".len()..];
+    let open = rest.find('[').expect("MediaBox array start");
+    let close = rest.find(']').expect("MediaBox array end");
+    rest[open + 1..close]
+        .split_whitespace()
+        .map(|n| n.parse::<f64>().expect("MediaBox number"))
+        .collect()
+}
+
+/// An inch-sized PDF render produces a page of exactly that size, regardless
+/// of the pixel ratio, and reports no pixel settings.
+#[test]
+fn test_render_pdf_in_inches() {
+    let frontend = DummyArkFrontend::lock();
+    frontend.open_ui_comm();
+
+    frontend.send_execute_request("plot(1:10)", ExecuteRequestOptions::default());
+    let plot_comm_id = recv_plot_comm_open(&frontend);
+
+    let reply = render_plot(
+        &frontend,
+        &plot_comm_id,
+        serde_json::json!({
+            "size": { "width": 7.25, "height": 5.5, "unit": "inches" },
+            "pixel_ratio": 2.0,
+            "format": "pdf",
+        }),
+    );
+
+    let reply: PlotBackendReply = serde_json::from_value(reply).unwrap();
+    let PlotBackendReply::RenderReply(result) = reply else {
+        panic!("Expected RenderReply, got {reply:?}");
+    };
+    assert!(result.settings.is_none());
+
+    // 7.25 x 5.5 in at 72 pt/in
+    assert_eq!(pdf_media_box(&result.data), vec![0.0, 0.0, 522.0, 396.0]);
+}
+
+/// A pixel-sized render goes through the `RenderSize` pixel arm: the image is
+/// scaled by the pixel ratio and the settings report the logical size.
+#[test]
+fn test_render_png_in_pixels() {
+    let frontend = DummyArkFrontend::lock();
+    frontend.open_ui_comm();
+
+    frontend.send_execute_request("plot(1:10)", ExecuteRequestOptions::default());
+    let plot_comm_id = recv_plot_comm_open(&frontend);
+
+    let reply = render_plot(
+        &frontend,
+        &plot_comm_id,
+        serde_json::json!({
+            "size": { "width": 400, "height": 300, "unit": "pixels" },
+            "pixel_ratio": 2.0,
+            "format": "png",
+        }),
+    );
+
+    let reply: PlotBackendReply = serde_json::from_value(reply).unwrap();
+    let PlotBackendReply::RenderReply(result) = reply else {
+        panic!("Expected RenderReply, got {reply:?}");
+    };
+    assert_eq!(png_dimensions(&result.data), (800, 600));
+
+    let settings = result.settings.expect("pixel renders report settings");
+    assert_eq!(
+        settings.size,
+        Some(PlotSize {
+            width: 400,
+            height: 300
+        })
+    );
+}
+
+/// Extract the `viewBox` numbers from base64-encoded SVG data. The `viewBox`
+/// is in points for both of Ark's SVG devices. Cairo writes it as
+/// `viewBox="0 0 522 396"` and svglite as `viewBox='0 0 522.00 396.00'`, and
+/// unlike `width` and `height` (which older Cairo writes without a unit) its
+/// numbers don't vary with the device's version.
+fn svg_view_box(base64_data: &str) -> Vec<f64> {
+    let bytes = BASE64_STANDARD
+        .decode(base64_data)
+        .or_else(|_| BASE64_STANDARD_NO_PAD.decode(base64_data))
+        .expect("Failed to decode base64 SVG data");
+    let text = String::from_utf8_lossy(&bytes);
+    let start = text.find("viewBox=").expect("SVG has a viewBox");
+    let rest = &text[start + "viewBox=".len()..];
+    let quote = rest.chars().next().expect("viewBox value");
+    let rest = &rest[quote.len_utf8()..];
+    let close = rest.find(quote).expect("viewBox value end");
+    rest[..close]
+        .split_whitespace()
+        .map(|n| n.parse::<f64>().expect("viewBox number"))
+        .collect()
+}
+
+/// An inch-sized SVG render produces a page of exactly that size, regardless
+/// of the pixel ratio, and reports no pixel settings.
+#[test]
+fn test_render_svg_in_inches() {
+    // Draws with svglite, a required test package. Cairo's `svg()`, the
+    // fallback, needs XQuartz on macOS, so it can't be relied on in CI.
+    let frontend = DummyArkFrontend::lock();
+    frontend.open_ui_comm();
+
+    frontend.send_execute_request("plot(1:10)", ExecuteRequestOptions::default());
+    let plot_comm_id = recv_plot_comm_open(&frontend);
+
+    let reply = render_plot(
+        &frontend,
+        &plot_comm_id,
+        serde_json::json!({
+            "size": { "width": 7.25, "height": 5.5, "unit": "inches" },
+            "pixel_ratio": 2.0,
+            "format": "svg",
+        }),
+    );
+
+    let Ok(PlotBackendReply::RenderReply(result)) =
+        serde_json::from_value::<PlotBackendReply>(reply.clone())
+    else {
+        panic!("Expected RenderReply, got {reply}");
+    };
+    assert!(result.settings.is_none());
+
+    // 7.25 x 5.5 in at 72 pt/in
+    assert_eq!(svg_view_box(&result.data), vec![0.0, 0.0, 522.0, 396.0]);
+}
+
+/// Inch sizes are only meaningful for vector formats, so a raster render in
+/// inches is answered with an error rather than a plot.
+#[test]
+fn test_render_inches_rejects_raster() {
+    let frontend = DummyArkFrontend::lock();
+    frontend.open_ui_comm();
+
+    frontend.send_execute_request("plot(1:10)", ExecuteRequestOptions::default());
+    let plot_comm_id = recv_plot_comm_open(&frontend);
+
+    let reply = render_plot(
+        &frontend,
+        &plot_comm_id,
+        serde_json::json!({
+            "size": { "width": 7.25, "height": 5.5, "unit": "inches" },
+            "pixel_ratio": 1.0,
+            "format": "png",
+        }),
+    );
+
+    let message = reply["error"]["message"]
+        .as_str()
+        .unwrap_or_else(|| panic!("Expected an error reply, got {reply:?}"));
+    assert!(message.contains("inches"), "Unexpected error: {message}");
+}
+
+/// Pixel sizes are whole pixels, so a fractional one is answered with an error
+/// rather than rounded, as it was before sizes could carry a unit.
+#[test]
+fn test_render_pixels_rejects_fractional_size() {
+    let frontend = DummyArkFrontend::lock();
+    frontend.open_ui_comm();
+
+    frontend.send_execute_request("plot(1:10)", ExecuteRequestOptions::default());
+    let plot_comm_id = recv_plot_comm_open(&frontend);
+
+    let reply = render_plot(
+        &frontend,
+        &plot_comm_id,
+        serde_json::json!({
+            "size": { "width": 400.5, "height": 300, "unit": "pixels" },
+            "pixel_ratio": 1.0,
+            "format": "png",
+        }),
+    );
+
+    let message = reply["error"]["message"]
+        .as_str()
+        .unwrap_or_else(|| panic!("Expected an error reply, got {reply:?}"));
+    assert!(message.contains("400.5"), "Unexpected error: {message}");
+}
+
+/// A plot area too small for the plot's margins replies with the
+/// `PlotTooSmall` error code, so the frontend can say so. posit-dev/positron#17441
+#[test]
+fn test_render_too_small_replies_with_plot_too_small_code() {
+    let frontend = DummyArkFrontend::lock();
+    frontend.open_ui_comm();
+
+    frontend.send_execute_request("plot(1:10)", ExecuteRequestOptions::default());
+    let plot_comm_id = recv_plot_comm_open(&frontend);
+
+    let reply = render_plot(
+        &frontend,
+        &plot_comm_id,
+        serde_json::json!({
+            "size": { "width": 20, "height": 20, "unit": "pixels" }, "pixel_ratio": 1.0, "format": "png"
+        }),
+    );
+
+    assert_eq!(
+        reply["error"]["code"],
+        JsonRpcErrorCode::PlotTooSmall as i64
+    );
+}
+
+/// A page in inches too small for the plot's margins also replies with the
+/// `PlotTooSmall` error code.
+#[test]
+fn test_render_too_small_in_inches_replies_with_plot_too_small_code() {
+    let frontend = DummyArkFrontend::lock();
+    frontend.open_ui_comm();
+
+    frontend.send_execute_request("plot(1:10)", ExecuteRequestOptions::default());
+    let plot_comm_id = recv_plot_comm_open(&frontend);
+
+    let reply = render_plot(
+        &frontend,
+        &plot_comm_id,
+        serde_json::json!({
+            "size": { "width": 0.5, "height": 0.5, "unit": "inches" }, "pixel_ratio": 1.0, "format": "pdf"
+        }),
+    );
+
+    assert_eq!(
+        reply["error"]["code"],
+        JsonRpcErrorCode::PlotTooSmall as i64
+    );
+}
+
+/// R raises the too-small message in English in every language today. This
+/// guards other-language sessions in case R adds a translation.
+#[test]
+fn test_render_too_small_in_german_session_replies_with_plot_too_small_code() {
+    let frontend = DummyArkFrontend::lock();
+    frontend.open_ui_comm();
+
+    frontend.send_execute_request(
+        "Sys.setenv(LANGUAGE = 'de'); plot(1:10)",
+        ExecuteRequestOptions::default(),
+    );
+    let plot_comm_id = recv_plot_comm_open(&frontend);
+
+    let reply = render_plot(
+        &frontend,
+        &plot_comm_id,
+        serde_json::json!({
+            "size": { "width": 20, "height": 20, "unit": "pixels" }, "pixel_ratio": 1.0, "format": "png"
+        }),
+    );
+
+    assert_eq!(
+        reply["error"]["code"],
+        JsonRpcErrorCode::PlotTooSmall as i64
+    );
+}
+
+#[test]
+fn test_render_too_large_replies_with_internal_error() {
+    let frontend = DummyArkFrontend::lock();
+    frontend.open_ui_comm();
+
+    frontend.send_execute_request("plot(1:10)", ExecuteRequestOptions::default());
+    let plot_comm_id = recv_plot_comm_open(&frontend);
+
+    // Over ragg's 50000px limit: an R error that isn't R's "doesn't fit" signal
+    let reply = render_plot(
+        &frontend,
+        &plot_comm_id,
+        serde_json::json!({
+            "size": { "width": 60000, "height": 60000, "unit": "pixels" }, "pixel_ratio": 1.0, "format": "png"
+        }),
+    );
+
+    assert_eq!(
+        reply["error"]["code"],
+        JsonRpcErrorCode::InternalError as i64
+    );
+}
+
+/// Wait for the `positron.plot` comm that a plot opens in dynamic mode, and
+/// the end of the execute request that drew it. Returns the comm ID.
+fn recv_plot_comm_open(frontend: &DummyArkFrontend) -> String {
     let deadline = std::time::Instant::now() + RECV_TIMEOUT;
     let mut plot_comm_id = None;
     let mut got_idle = false;
@@ -845,63 +1152,52 @@ fn test_render_intrinsic_size_uses_high_dpi() {
             );
         };
         match msg {
-            amalthea::wire::jupyter_message::Message::CommOpen(data)
-                if data.content.target_name == "positron.plot" =>
-            {
+            Message::CommOpen(data) if data.content.target_name == "positron.plot" => {
                 plot_comm_id = Some(data.content.comm_id);
             },
-            amalthea::wire::jupyter_message::Message::Status(data)
-                if data.content.execution_state == amalthea::wire::status::ExecutionState::Idle =>
-            {
+            Message::Status(data) if data.content.execution_state == ExecutionState::Idle => {
                 got_idle = true;
             },
             _ => {},
         }
     }
     frontend.recv_shell_execute_reply();
-    let plot_comm_id = plot_comm_id.unwrap();
+    let Some(plot_comm_id) = plot_comm_id else {
+        panic!("No plot comm");
+    };
+    plot_comm_id
+}
 
-    // Render at intrinsic size (size = null), as the plot pane does when the
-    // intrinsic sizing policy is selected. Use pixel_ratio 1 (a non-HiDPI
-    // display) to expose the low-resolution bug.
-    let data = serde_json::json!({
-        "method": "render",
-        "params": { "size": null, "pixel_ratio": 1.0, "format": "png" },
-        "id": "render-rpc",
-    });
-    frontend.send_shell_comm_msg(plot_comm_id.clone(), data);
+/// Send a `render` request to a plot comm and return the raw JSON-RPC reply.
+fn render_plot(
+    frontend: &DummyArkFrontend,
+    plot_comm_id: &str,
+    params: serde_json::Value,
+) -> serde_json::Value {
+    let data = serde_json::json!({ "method": "render", "params": params, "id": "render-rpc" });
+    frontend.send_shell_comm_msg(plot_comm_id.to_string(), data);
 
-    // Drain until the plot comm's render reply arrives.
     let deadline = std::time::Instant::now() + RECV_TIMEOUT;
     let reply = loop {
         let remaining = deadline.saturating_duration_since(std::time::Instant::now());
         let Some(msg) = frontend.recv_iopub_with_timeout(remaining) else {
             panic!("Timed out waiting for render reply");
         };
-        if let amalthea::wire::jupyter_message::Message::CommMsg(msg) = msg {
+        if let Message::CommMsg(msg) = msg {
             if msg.content.comm_id == plot_comm_id {
                 break msg.content.data;
             }
         }
     };
     frontend.recv_iopub_idle();
-
-    let reply: PlotBackendReply = serde_json::from_value(reply).unwrap();
-    let PlotBackendReply::RenderReply(result) = reply else {
-        panic!("Expected RenderReply, got {reply:?}");
-    };
-    let (width, height) = png_dimensions(&result.data);
-
-    // 4x2 inches at the intrinsic render DPI (192), independent of the OS base
-    // screen DPI. Before the fix this rendered at 288x144 (4x2 in at 72 DPI on
-    // Linux) or 384x192 (at 96 DPI on macOS).
-    assert_eq!((width, height), (768, 384));
+    reply
 }
 
-/// Test that plots rendered with output_width_px (but no fig dimensions)
-/// produce a PNG at the expected width with a 4:3 aspect ratio.
+/// Test that plots in inline output (output_width_px set, but no fig
+/// dimensions) render at the Quarto default figure size rather than growing
+/// with the output width (posit-dev/positron#15260).
 #[test]
-fn test_plot_with_output_width_metadata() {
+fn test_plot_with_output_width_uses_default_fig_size() {
     let frontend = DummyArkFrontend::lock();
 
     let code = "plot(1:10)";
@@ -921,9 +1217,183 @@ fn test_plot_with_output_width_metadata() {
         .expect("display_data should contain image/png");
     let (width, height) = png_dimensions(png_data);
 
-    // 600px wide, 600 / (4/3) = 450px tall
-    assert_eq!(width, 600);
-    assert_eq!(height, 450);
+    // 7 inches * DPI, 5 inches * DPI
+    assert_eq!(width, (7.0 * DEFAULT_DPI).round() as u32);
+    assert_eq!(height, (5.0 * DEFAULT_DPI).round() as u32);
+
+    frontend.recv_iopub_idle();
+    frontend.recv_shell_execute_reply();
+}
+
+/// Test that the default figure size in inline output is rendered at the
+/// output pixel ratio and reports its logical size in the metadata.
+#[test]
+fn test_plot_with_output_width_and_pixel_ratio_uses_default_fig_size() {
+    let frontend = DummyArkFrontend::lock();
+
+    let code = "plot(1:10)";
+    frontend.send_execute_request(code, ExecuteRequestOptions {
+        positron: Some(ExecuteRequestPositron {
+            output_width_px: Some(600.0),
+            output_pixel_ratio: Some(2.0),
+            ..Default::default()
+        }),
+        ..ExecuteRequestOptions::default()
+    });
+    frontend.recv_iopub_busy();
+    frontend.recv_iopub_execute_input();
+
+    let display = frontend.recv_iopub_display_data_content();
+    let png_data = display.data["image/png"]
+        .as_str()
+        .expect("display_data should contain image/png");
+    let (width, height) = png_dimensions(png_data);
+
+    let logical_width = (7.0 * DEFAULT_DPI).round() as u32;
+    let logical_height = (5.0 * DEFAULT_DPI).round() as u32;
+
+    assert_eq!(width, logical_width * 2);
+    assert_eq!(height, logical_height * 2);
+
+    let image_metadata = &display.metadata["image/png"];
+    assert_eq!(image_metadata["width"], logical_width);
+    assert_eq!(image_metadata["height"], logical_height);
+
+    frontend.recv_iopub_idle();
+    frontend.recv_shell_execute_reply();
+}
+
+/// Test that the `ark.plot.width` option overrides the default figure size
+/// used in inline output.
+#[test]
+fn test_plot_option_overrides_output_width_default() {
+    let frontend = DummyArkFrontend::lock();
+
+    frontend.execute_request_invisibly("options(ark.plot.width = 4)");
+
+    let code = "plot(1:10)";
+    frontend.send_execute_request(code, ExecuteRequestOptions {
+        positron: Some(ExecuteRequestPositron {
+            output_width_px: Some(600.0),
+            ..Default::default()
+        }),
+        ..ExecuteRequestOptions::default()
+    });
+    frontend.recv_iopub_busy();
+    frontend.recv_iopub_execute_input();
+
+    let display = frontend.recv_iopub_display_data_content();
+    let png_data = display.data["image/png"]
+        .as_str()
+        .expect("display_data should contain image/png");
+    let (width, height) = png_dimensions(png_data);
+
+    // 4 inches (option) * DPI, 5 inches (default) * DPI
+    assert_eq!(width, (4.0 * DEFAULT_DPI).round() as u32);
+    assert_eq!(height, (5.0 * DEFAULT_DPI).round() as u32);
+
+    frontend.recv_iopub_idle();
+    frontend.recv_shell_execute_reply();
+}
+
+/// Test that the `ark.plot.height` option overrides the default figure height
+/// used in inline output, with the width keeping its default.
+#[test]
+fn test_plot_height_option_overrides_output_width_default() {
+    let frontend = DummyArkFrontend::lock();
+
+    frontend.execute_request_invisibly("options(ark.plot.height = 3)");
+
+    let code = "plot(1:10)";
+    frontend.send_execute_request(code, ExecuteRequestOptions {
+        positron: Some(ExecuteRequestPositron {
+            output_width_px: Some(600.0),
+            ..Default::default()
+        }),
+        ..ExecuteRequestOptions::default()
+    });
+    frontend.recv_iopub_busy();
+    frontend.recv_iopub_execute_input();
+
+    let display = frontend.recv_iopub_display_data_content();
+    let png_data = display.data["image/png"]
+        .as_str()
+        .expect("display_data should contain image/png");
+    let (width, height) = png_dimensions(png_data);
+
+    // 7 inches (default) * DPI, 3 inches (option) * DPI
+    assert_eq!(width, (7.0 * DEFAULT_DPI).round() as u32);
+    assert_eq!(height, (3.0 * DEFAULT_DPI).round() as u32);
+
+    frontend.recv_iopub_idle();
+    frontend.recv_shell_execute_reply();
+}
+
+/// Test that a cell's fig-width/fig-height win over the session-wide
+/// `ark.plot.width`/`ark.plot.height` options (posit-dev/positron#15287).
+#[test]
+fn test_plot_fig_size_metadata_overrides_plot_options() {
+    let frontend = DummyArkFrontend::lock();
+
+    frontend.execute_request_invisibly("options(ark.plot.width = 10, ark.plot.height = 8)");
+
+    let code = "plot(1:10)";
+    frontend.send_execute_request(code, ExecuteRequestOptions {
+        positron: Some(ExecuteRequestPositron {
+            fig_width: Some(2.0),
+            fig_height: Some(2.0),
+            output_width_px: Some(600.0),
+            ..Default::default()
+        }),
+        ..ExecuteRequestOptions::default()
+    });
+    frontend.recv_iopub_busy();
+    frontend.recv_iopub_execute_input();
+
+    let display = frontend.recv_iopub_display_data_content();
+    let png_data = display.data["image/png"]
+        .as_str()
+        .expect("display_data should contain image/png");
+    let (width, height) = png_dimensions(png_data);
+
+    // 2 inches * DPI on both sides, ignoring the options
+    assert_eq!(width, (2.0 * DEFAULT_DPI).round() as u32);
+    assert_eq!(height, (2.0 * DEFAULT_DPI).round() as u32);
+
+    frontend.recv_iopub_idle();
+    frontend.recv_shell_execute_reply();
+}
+
+/// Test that a lone fig-width wins over `ark.plot.width`, while the height
+/// comes from `ark.plot.height` rather than the Quarto default
+/// (posit-dev/positron#15287).
+#[test]
+fn test_plot_lone_fig_width_metadata_with_plot_options() {
+    let frontend = DummyArkFrontend::lock();
+
+    frontend.execute_request_invisibly("options(ark.plot.width = 10, ark.plot.height = 3)");
+
+    let code = "plot(1:10)";
+    frontend.send_execute_request(code, ExecuteRequestOptions {
+        positron: Some(ExecuteRequestPositron {
+            fig_width: Some(2.0),
+            output_width_px: Some(600.0),
+            ..Default::default()
+        }),
+        ..ExecuteRequestOptions::default()
+    });
+    frontend.recv_iopub_busy();
+    frontend.recv_iopub_execute_input();
+
+    let display = frontend.recv_iopub_display_data_content();
+    let png_data = display.data["image/png"]
+        .as_str()
+        .expect("display_data should contain image/png");
+    let (width, height) = png_dimensions(png_data);
+
+    // 2 inches (cell) * DPI, 3 inches (option) * DPI
+    assert_eq!(width, (2.0 * DEFAULT_DPI).round() as u32);
+    assert_eq!(height, (3.0 * DEFAULT_DPI).round() as u32);
 
     frontend.recv_iopub_idle();
     frontend.recv_shell_execute_reply();
@@ -1160,6 +1630,258 @@ stopifnot(id1 == id2)
     // Panel update arrives after comm_open (barrier ensures ordering)
     let update = frontend.recv_iopub_comm_msg();
     assert_eq!(update.comm_id, open.comm_id);
+
+    frontend.recv_iopub_ui_prompt_state();
+    frontend.recv_iopub_idle();
+    frontend.recv_shell_execute_reply();
+}
+
+/// Positron path: layers drawn on a page just before the next page starts
+/// reach that page's comm as an update.
+///
+/// `plot.default()` holds the device while it calls `plot.new()`, so the red
+/// point on page 1 is recorded while rendering is held. Its update must still
+/// be sent on page 1's comm after the hold is released
+/// (posit-dev/positron#17240).
+#[test]
+fn test_positron_held_layers_update_previous_page() {
+    let frontend = DummyArkFrontend::lock();
+    frontend.open_ui_comm();
+
+    let code = r#"
+local({
+    plot(1:10)
+    points(5, 5, col = "red")
+    plot(1:5)
+    points(3, 3, col = "blue")
+})
+"#;
+    frontend.send_execute_request(code, ExecuteRequestOptions::default());
+    frontend.recv_iopub_busy();
+    frontend.recv_iopub_execute_input();
+
+    let open1 = frontend.recv_iopub_comm_open();
+    let open2 = frontend.recv_iopub_comm_open();
+    assert_ne!(open1.comm_id, open2.comm_id);
+
+    // Page 1 gets its held update once `plot.default()` releases the hold,
+    // with a fresh rendering of the finished page
+    let update1 = frontend.recv_iopub_comm_msg();
+    assert_eq!(update1.comm_id, open1.comm_id);
+    assert_eq!(update1.data["method"], "update");
+    assert!(update1.data["params"]["pre_render"]["data"].is_string());
+
+    // Page 2 gets its update when the request completes
+    let update2 = frontend.recv_iopub_comm_msg();
+    assert_eq!(update2.comm_id, open2.comm_id);
+
+    frontend.recv_iopub_ui_prompt_state();
+    frontend.recv_iopub_idle();
+    frontend.recv_shell_execute_reply();
+}
+
+/// Positron path: a page is complete in the frontend while R waits at the
+/// `devAskNewPage()` prompt.
+///
+/// `demo(graphics)` sets `devAskNewPage(TRUE)`, so R asks "Hit <Return> to
+/// see next plot" inside `plot.new()`, after `plot.default()` has held the
+/// device. The red point on page 1 was drawn before that hold, so it must
+/// reach the frontend before the prompt (posit-dev/positron#7680).
+#[test]
+fn test_positron_ask_new_page_prompt_shows_complete_page() {
+    let frontend = DummyArkFrontend::lock();
+    frontend.open_ui_comm();
+
+    let code = r#"
+local({
+    old <- grDevices::devAskNewPage(TRUE)
+    on.exit(grDevices::devAskNewPage(old))
+    plot(1:10)
+    points(5, 5, col = "red")
+    plot(1:5)
+})
+"#;
+    frontend.send_execute_request(code, ExecuteRequestOptions::default());
+    frontend.recv_iopub_busy();
+    frontend.recv_iopub_execute_input();
+
+    // R also asks before the first page on a fresh device
+    assert_eq!(
+        frontend.recv_stdin_input_request(),
+        "Hit <Return> to see next plot: "
+    );
+    frontend.send_stdin_input_reply(String::new());
+
+    let open1 = frontend.recv_iopub_comm_open();
+
+    assert_eq!(
+        frontend.recv_stdin_input_request(),
+        "Hit <Return> to see next plot: "
+    );
+
+    // R can't continue until we reply, so this update was sent before the prompt
+    let update1 = frontend.recv_iopub_comm_msg();
+    assert_eq!(update1.comm_id, open1.comm_id);
+    assert_eq!(update1.data["method"], "update");
+
+    frontend.send_stdin_input_reply(String::new());
+
+    // Page 1 was complete at the prompt, so it gets no second update
+    let open2 = frontend.recv_iopub_comm_open();
+    assert_ne!(open1.comm_id, open2.comm_id);
+
+    frontend.recv_iopub_ui_prompt_state();
+    frontend.recv_iopub_idle();
+    frontend.recv_shell_execute_reply();
+}
+
+/// Positron path: layers added to a page reach the frontend before
+/// `readline()` waits for the user (posit-dev/positron#7680).
+#[test]
+fn test_positron_readline_shows_complete_page() {
+    let frontend = DummyArkFrontend::lock();
+    frontend.open_ui_comm();
+
+    let code = r#"
+local({
+    plot(1:10)
+    points(5, 5, col = "red")
+    invisible(readline("Continue? "))
+})
+"#;
+    frontend.send_execute_request(code, ExecuteRequestOptions::default());
+    frontend.recv_iopub_busy();
+    frontend.recv_iopub_execute_input();
+
+    let open = frontend.recv_iopub_comm_open();
+
+    assert_eq!(frontend.recv_stdin_input_request(), "Continue? ");
+
+    // R can't continue until we reply, so this update was sent before the prompt
+    let update = frontend.recv_iopub_comm_msg();
+    assert_eq!(update.comm_id, open.comm_id);
+    assert_eq!(update.data["method"], "update");
+
+    frontend.send_stdin_input_reply(String::new());
+
+    frontend.recv_iopub_ui_prompt_state();
+    frontend.recv_iopub_idle();
+    frontend.recv_shell_execute_reply();
+}
+
+/// Positron path: drawing done while held, after the update sent at an input
+/// prompt, still reaches the frontend when the hold is released.
+///
+/// Page 1 has two panels. The red point is drawn before `dev.hold()`, so it
+/// is sent at the prompt. Panel 2 is drawn while held, so it must arrive as
+/// a later update for the same page at `dev.flush()`.
+#[test]
+fn test_positron_readline_while_held_keeps_later_panel() {
+    let frontend = DummyArkFrontend::lock();
+    frontend.open_ui_comm();
+
+    let code = r#"
+local({
+    old <- par(mfrow = c(1, 2))
+    on.exit(par(old))
+    plot(1:10)
+    points(5, 5, col = "red")
+    invisible(dev.hold())
+    plot(1:5)
+    invisible(readline("Continue? "))
+    invisible(dev.flush())
+})
+"#;
+    frontend.send_execute_request(code, ExecuteRequestOptions::default());
+    frontend.recv_iopub_busy();
+    frontend.recv_iopub_execute_input();
+
+    let open = frontend.recv_iopub_comm_open();
+
+    assert_eq!(frontend.recv_stdin_input_request(), "Continue? ");
+
+    // The red point, drawn before the hold, is sent before the prompt
+    let at_prompt = frontend.recv_iopub_comm_msg();
+    assert_eq!(at_prompt.comm_id, open.comm_id);
+    assert_eq!(at_prompt.data["method"], "update");
+
+    frontend.send_stdin_input_reply(String::new());
+
+    // Panel 2 is sent when `dev.flush()` releases the hold
+    let at_flush = frontend.recv_iopub_comm_msg();
+    assert_eq!(at_flush.comm_id, open.comm_id);
+    assert_eq!(at_flush.data["method"], "update");
+    assert_ne!(
+        at_flush.data["params"]["pre_render"]["data"],
+        at_prompt.data["params"]["pre_render"]["data"]
+    );
+
+    frontend.recv_iopub_ui_prompt_state();
+    frontend.recv_iopub_idle();
+    frontend.recv_shell_execute_reply();
+}
+
+/// Positron path: a page sent at an input prompt while held isn't sent again
+/// at `dev.flush()` when nothing was drawn under the hold.
+#[test]
+fn test_positron_readline_while_held_no_redundant_update() {
+    let frontend = DummyArkFrontend::lock();
+    frontend.open_ui_comm();
+
+    let code = r#"
+local({
+    plot(1:10)
+    points(5, 5, col = "red")
+    invisible(dev.hold())
+    invisible(readline("Continue? "))
+    invisible(dev.flush())
+})
+"#;
+    frontend.send_execute_request(code, ExecuteRequestOptions::default());
+    frontend.recv_iopub_busy();
+    frontend.recv_iopub_execute_input();
+
+    let open = frontend.recv_iopub_comm_open();
+
+    assert_eq!(frontend.recv_stdin_input_request(), "Continue? ");
+
+    let update = frontend.recv_iopub_comm_msg();
+    assert_eq!(update.comm_id, open.comm_id);
+    assert_eq!(update.data["method"], "update");
+
+    frontend.send_stdin_input_reply(String::new());
+
+    // No second update for the page at `dev.flush()`
+    frontend.recv_iopub_ui_prompt_state();
+    frontend.recv_iopub_idle();
+    frontend.recv_shell_execute_reply();
+}
+
+/// Positron path: `dev.hold()` keeps hiding a page drawn entirely while held,
+/// even when R waits for input before `dev.flush()`.
+#[test]
+fn test_positron_readline_keeps_held_page_hidden() {
+    let frontend = DummyArkFrontend::lock();
+    frontend.open_ui_comm();
+
+    let code = r#"
+local({
+    invisible(dev.hold())
+    plot(1:10)
+    invisible(readline("Continue? "))
+    invisible(dev.flush())
+})
+"#;
+    frontend.send_execute_request(code, ExecuteRequestOptions::default());
+    frontend.recv_iopub_busy();
+    frontend.recv_iopub_execute_input();
+
+    assert_eq!(frontend.recv_stdin_input_request(), "Continue? ");
+    frontend.send_stdin_input_reply(String::new());
+
+    // The page is only sent once the hold is released
+    let open = frontend.recv_iopub_comm_open();
+    assert_eq!(open.target_name, "positron.plot");
 
     frontend.recv_iopub_ui_prompt_state();
     frontend.recv_iopub_idle();
@@ -1509,4 +2231,316 @@ stopifnot(
     frontend.recv_iopub_ui_prompt_state();
     frontend.recv_iopub_idle();
     frontend.recv_shell_execute_reply();
+}
+
+// Shadow device size follows the Plots pane (posit-dev/positron#12138)
+
+const DPI: &str = ".ps.internal(default_resolution_in_pixels_per_inch())";
+
+#[test]
+fn test_render_settings_before_device_creation() {
+    let frontend = DummyArkFrontend::lock();
+    let ui_comm_id = frontend.open_ui_comm();
+    frontend.send_plot_render_settings(&ui_comm_id, 800, 600);
+
+    let code = format!(
+        "x <- .ark.graphics.device(); isTRUE(all.equal(dev.size('in'), c(800, 600) / {DPI}))"
+    );
+    frontend.execute_request_with_ui_comm(&code, |result| assert_eq!(result, "[1] TRUE"));
+}
+
+#[test]
+fn test_render_settings_after_device_creation() {
+    let frontend = DummyArkFrontend::lock();
+    let ui_comm_id = frontend.open_ui_comm();
+    frontend.execute_request_with_ui_comm("x <- .ark.graphics.device(); 'ok'", |result| {
+        assert_eq!(result, "[1] \"ok\"")
+    });
+    frontend.send_plot_render_settings(&ui_comm_id, 1000, 500);
+
+    let code = format!("isTRUE(all.equal(dev.size('in'), c(1000, 500) / {DPI}))");
+    frontend.execute_request_with_ui_comm(&code, |result| assert_eq!(result, "[1] TRUE"));
+
+    // grid reads the device size through the device's `size` callback.
+    // `grid.newpage()` opens a plot comm, so collect the messages instead.
+    frontend.execute_request_collect(
+        "grid::grid.newpage(); w <- grid::convertWidth(grid::unit(1, 'npc'), 'in', valueOnly = TRUE)",
+    );
+    let code = format!("isTRUE(all.equal(w, 1000 / {DPI}))");
+    frontend.execute_request_with_ui_comm(&code, |result| assert_eq!(result, "[1] TRUE"));
+}
+
+#[test]
+fn test_resize_targets_ark_device_not_current_device() {
+    let frontend = DummyArkFrontend::lock();
+    let ui_comm_id = frontend.open_ui_comm();
+    frontend.execute_request_with_ui_comm(
+        "x <- .ark.graphics.device(); ark_dev <- dev.cur(); f <- tempfile(fileext = '.pdf'); pdf(f, width = 3, height = 2); 'ok'",
+        |result| assert_eq!(result, "[1] \"ok\""),
+    );
+    frontend.send_plot_render_settings(&ui_comm_id, 800, 600);
+
+    // The pdf device is untouched and still current
+    frontend.execute_request_with_ui_comm("isTRUE(all.equal(dev.size('in'), c(3, 2)))", |result| {
+        assert_eq!(result, "[1] TRUE")
+    });
+
+    let code = format!(
+        "invisible(dev.off()); invisible(dev.set(ark_dev)); isTRUE(all.equal(dev.size('in'), c(800, 600) / {DPI}))"
+    );
+    frontend.execute_request_with_ui_comm(&code, |result| assert_eq!(result, "[1] TRUE"));
+}
+
+#[test]
+fn test_resize_after_ark_device_closed() {
+    let frontend = DummyArkFrontend::lock();
+    let ui_comm_id = frontend.open_ui_comm();
+    frontend.execute_request_with_ui_comm(
+        "x <- .ark.graphics.device(); invisible(dev.off()); 'ok'",
+        |result| assert_eq!(result, "[1] \"ok\""),
+    );
+    frontend.send_plot_render_settings(&ui_comm_id, 700, 350);
+
+    let code = format!(
+        "x <- .ark.graphics.device(); isTRUE(all.equal(dev.size('in'), c(700, 350) / {DPI}))"
+    );
+    frontend.execute_request_with_ui_comm(&code, |result| assert_eq!(result, "[1] TRUE"));
+}
+
+#[test]
+fn test_resize_with_png_fallback_device() {
+    let frontend = DummyArkFrontend::lock();
+    let ui_comm_id = frontend.open_ui_comm();
+    frontend.execute_request_with_ui_comm(
+        "options(ark.ragg = FALSE); .ps.internal(use_ragg())",
+        |result| assert_eq!(result, "[1] FALSE"),
+    );
+    frontend.execute_request_with_ui_comm("x <- .ark.graphics.device(); 'ok'", |result| {
+        assert_eq!(result, "[1] \"ok\"")
+    });
+    frontend.send_plot_render_settings(&ui_comm_id, 1000, 500);
+
+    let code = format!("isTRUE(all.equal(dev.size('in'), c(1000, 500) / {DPI}))");
+    frontend.execute_request_with_ui_comm(&code, |result| assert_eq!(result, "[1] TRUE"));
+}
+
+#[test]
+fn test_no_ui_comm_keeps_default_device_size() {
+    let frontend = DummyArkFrontend::lock();
+    // Both shadow devices default to five inches. Quartz reports bounds
+    // in points (360), while ragg reports pixels at 96 DPI (480).
+    frontend.execute_request(
+        "x <- .ark.graphics.device(); isTRUE(all.equal(dev.size('in'), c(5, 5)))",
+        |result| assert_eq!(result, "[1] TRUE"),
+    );
+}
+
+#[test]
+fn test_legend_measured_at_pane_size() {
+    // posit-dev/positron#13500
+    let frontend = DummyArkFrontend::lock();
+
+    if !frontend.is_installed("ragg") {
+        report_skipped("test_legend_measured_at_pane_size", "ragg");
+        return;
+    }
+
+    let ui_comm_id = frontend.open_ui_comm();
+    frontend.send_plot_render_settings(&ui_comm_id, 792, 714);
+
+    frontend.execute_request_collect(
+        "plot(1:10); w_ark <- legend('topright', legend = c('Adelie', 'Chinstrap', 'Gentoo'), pch = 1, title = 'Species')$rect$w",
+    );
+
+    // Same plot on a ragg device opened directly at the pane size
+    let code = format!(
+        "f <- tempfile(fileext = '.png'); ragg::agg_png(f, width = 792, height = 714, res = {DPI}); plot(1:10); w_ref <- legend('topright', legend = c('Adelie', 'Chinstrap', 'Gentoo'), pch = 1, title = 'Species')$rect$w; invisible(dev.off()); isTRUE(all.equal(w_ark, w_ref))"
+    );
+    frontend.execute_request_with_ui_comm(&code, |result| assert_eq!(result, "[1] TRUE"));
+}
+
+// A replayed display list can run R code (`recordGraphics()`). That code must
+// not open a nested prompt while the UI comm handler is running.
+#[test]
+fn test_resize_replay_does_not_enter_browser() {
+    let frontend = DummyArkFrontend::lock();
+    let ui_comm_id = frontend.open_ui_comm();
+
+    // Draws nothing the first time, calls `browser()` and `readline()` on
+    // replay. `after_browser` is set only if the replay continues after the
+    // nested prompt closes.
+    frontend.execute_request_collect(
+        "first <- TRUE; after_browser <- FALSE; plot.new(); recordGraphics({ if (!first) { browser(); readline('x? '); after_browser <<- TRUE }; first <<- FALSE }, list(), environment())",
+    );
+
+    frontend.send_plot_render_settings(&ui_comm_id, 900, 450);
+
+    // A nested REPL would still hold the UI comm handler borrow, so this
+    // second message would panic with a `BorrowMutError`
+    frontend.send_plot_render_settings(&ui_comm_id, 950, 450);
+
+    frontend.execute_request_with_ui_comm("after_browser", |result| assert_eq!(result, "[1] TRUE"));
+
+    frontend.execute_request_with_ui_comm("1 + 1", |result| assert_eq!(result, "[1] 2"));
+}
+
+/// Comm IDs of the `positron.plot` comms opened in `messages`
+fn plot_comm_opens(messages: &[Message]) -> Vec<String> {
+    messages
+        .iter()
+        .filter_map(|msg| match msg {
+            Message::CommOpen(data) if data.content.target_name == "positron.plot" => {
+                Some(data.content.comm_id.clone())
+            },
+            _ => None,
+        })
+        .collect()
+}
+
+/// Number of comm messages sent on `comm_id` in `messages`
+fn comm_msg_count(messages: &[Message], comm_id: &str) -> usize {
+    messages
+        .iter()
+        .filter(|msg| matches!(msg, Message::CommMsg(data) if data.content.comm_id == comm_id))
+        .count()
+}
+
+/// Draw a plot and return the ID of the plot comm it opens
+#[track_caller]
+fn draw_plot(frontend: &DummyArkFrontend, code: &str) -> String {
+    let opens = plot_comm_opens(&frontend.execute_request_collect(code));
+    assert_eq!(opens.len(), 1);
+    opens.into_iter().next().unwrap_or_default()
+}
+
+/// Draws a plot whose replay throws an R error. The first draw succeeds.
+const PLOT_FAILING_ON_REPLAY: &str = "first <- TRUE; plot(1:10); recordGraphics({ if (!first) stop('replay boom'); first <<- FALSE }, list(), environment())";
+
+#[test]
+fn test_resize_with_existing_plot_updates_par_without_plot_events() {
+    let frontend = DummyArkFrontend::lock();
+    let ui_comm_id = frontend.open_ui_comm();
+    let plot_comm_id = draw_plot(&frontend, "plot(1:10)");
+
+    // Panics if the resize opens or updates a plot comm
+    frontend.send_plot_render_settings(&ui_comm_id, 900, 450);
+
+    let code = format!("isTRUE(all.equal(par('din'), c(900, 450) / {DPI}))");
+    frontend.execute_request_with_ui_comm(&code, |result| assert_eq!(result, "[1] TRUE"));
+
+    // Adding to the plot updates the same plot
+    let messages = frontend.execute_request_collect("abline(h = 5)");
+    assert_eq!(plot_comm_opens(&messages).len(), 0);
+    assert_eq!(comm_msg_count(&messages, &plot_comm_id), 1);
+}
+
+#[test]
+fn test_resize_replay_error_is_contained() {
+    let frontend = DummyArkFrontend::lock();
+    let ui_comm_id = frontend.open_ui_comm();
+    draw_plot(&frontend, PLOT_FAILING_ON_REPLAY);
+
+    // Panics on stream output (error or warning text)
+    frontend.send_plot_render_settings(&ui_comm_id, 900, 450);
+
+    // A new plot opens a new comm, so the plot hooks are active again. Panics
+    // on stream output, so no deferred warning is printed either.
+    draw_plot(&frontend, "plot(1:10)");
+}
+
+#[test]
+fn test_resize_replay_keeps_other_device_current() {
+    let frontend = DummyArkFrontend::lock();
+    let ui_comm_id = frontend.open_ui_comm();
+    draw_plot(&frontend, "plot(1:10)");
+
+    frontend.execute_request_with_ui_comm(
+        "ark_dev <- dev.cur(); f <- tempfile(fileext = '.pdf'); pdf(f, width = 3, height = 2, compress = FALSE); pdf_dev <- dev.cur(); 'ok'",
+        |result| assert_eq!(result, "[1] \"ok\""),
+    );
+
+    // Panics if the resize opens or updates a plot comm
+    frontend.send_plot_render_settings(&ui_comm_id, 900, 450);
+
+    frontend.execute_request_with_ui_comm(
+        "identical(dev.cur(), pdf_dev) && isTRUE(all.equal(dev.size('in'), c(3, 2)))",
+        |result| assert_eq!(result, "[1] TRUE"),
+    );
+
+    // The replay drew no page on the pdf device
+    frontend.execute_request_with_ui_comm(
+        "invisible(dev.off()); sum(grepl('/Type /Page /', readLines(f, warn = FALSE), fixed = TRUE, useBytes = TRUE))",
+        |result| assert_eq!(result, "[1] 0"),
+    );
+
+    let code =
+        format!("invisible(dev.set(ark_dev)); isTRUE(all.equal(par('din'), c(900, 450) / {DPI}))");
+    frontend.execute_request_with_ui_comm(&code, |result| assert_eq!(result, "[1] TRUE"));
+}
+
+#[test]
+fn test_resize_during_dev_hold() {
+    let frontend = DummyArkFrontend::lock();
+    let ui_comm_id = frontend.open_ui_comm();
+
+    // The hold defers the plot
+    let messages = frontend.execute_request_collect("invisible(dev.hold()); plot(1:10)");
+    assert_eq!(plot_comm_opens(&messages).len(), 0);
+
+    // Panics if the resize opens or updates a plot comm
+    frontend.send_plot_render_settings(&ui_comm_id, 900, 450);
+
+    let messages = frontend.execute_request_collect("invisible(dev.flush())");
+    assert_eq!(plot_comm_opens(&messages).len(), 1);
+}
+
+#[test]
+fn test_resize_replay_error_restores_current_device() {
+    let frontend = DummyArkFrontend::lock();
+    let ui_comm_id = frontend.open_ui_comm();
+    draw_plot(&frontend, PLOT_FAILING_ON_REPLAY);
+
+    frontend.execute_request_with_ui_comm(
+        "f <- tempfile(fileext = '.pdf'); pdf(f, width = 3, height = 2); pdf_dev <- dev.cur(); 'ok'",
+        |result| assert_eq!(result, "[1] \"ok\""),
+    );
+
+    // Panics on stream output
+    frontend.send_plot_render_settings(&ui_comm_id, 900, 450);
+
+    frontend.execute_request_with_ui_comm(
+        "identical(dev.cur(), pdf_dev) && isTRUE(all.equal(dev.size('in'), c(3, 2)))",
+        |result| assert_eq!(result, "[1] TRUE"),
+    );
+}
+
+#[test]
+fn test_resize_at_nested_prompt_skips_replay() {
+    let frontend = DummyArkFrontend::lock();
+    let ui_comm_id = frontend.open_ui_comm();
+    draw_plot(&frontend, "plot(1:10)");
+    frontend.execute_request_with_ui_comm("din_before <- par('din'); 'ok'", |result| {
+        assert_eq!(result, "[1] \"ok\"")
+    });
+
+    // Stop at a browser prompt inside a function
+    frontend.execute_request_collect("f <- function() browser(); f()");
+
+    frontend.send_plot_render_settings(&ui_comm_id, 900, 450);
+
+    // No replay at a nested prompt, so base graphics state is unchanged, but
+    // the device bounds follow the pane
+    // (At a browser prompt, results arrive on stdout)
+    let stdout = frontend.execute_request_with_ui_comm_stdout("identical(par('din'), din_before)");
+    assert_eq!(stdout, "[1] TRUE\n");
+    let code = format!("isTRUE(all.equal(dev.size('in'), c(900, 450) / {DPI}))");
+    let stdout = frontend.execute_request_with_ui_comm_stdout(&code);
+    assert_eq!(stdout, "[1] TRUE\n");
+
+    frontend.execute_request_collect("Q");
+
+    // The next plot uses the new size
+    draw_plot(&frontend, "plot(1:10)");
+    let code = format!("isTRUE(all.equal(par('din'), c(900, 450) / {DPI}))");
+    frontend.execute_request_with_ui_comm(&code, |result| assert_eq!(result, "[1] TRUE"));
 }

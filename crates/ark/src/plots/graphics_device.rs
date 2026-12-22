@@ -14,7 +14,12 @@ use std::fs::File;
 use std::io::BufReader;
 use std::io::Read;
 use std::rc::Rc;
+use std::thread;
+use std::time::Duration;
+use std::time::Instant;
 
+use amalthea::comm::base_comm::JsonRpcErrorCode;
+use amalthea::comm::base_comm::RpcError;
 use amalthea::comm::comm_channel::CommMsg;
 use amalthea::comm::plot_comm::IntrinsicSize;
 use amalthea::comm::plot_comm::PlotBackendReply;
@@ -28,7 +33,13 @@ use amalthea::comm::plot_comm::PlotRenderSettings;
 use amalthea::comm::plot_comm::PlotResult;
 use amalthea::comm::plot_comm::PlotSize;
 use amalthea::comm::plot_comm::PlotUnit;
+use amalthea::comm::plot_comm::RenderSize;
 use amalthea::comm::plot_comm::UpdateParams;
+use amalthea::comm::ui_comm::LocatePlotPointParams;
+use amalthea::comm::ui_comm::PlotPoint;
+use amalthea::comm::ui_comm::UiFrontendReply;
+use amalthea::comm::ui_comm::UiFrontendRequest;
+use amalthea::log_content::Redacted;
 use amalthea::socket::comm::CommOutgoingTx;
 use amalthea::socket::iopub::IOPubMessage;
 use amalthea::wire::display_data::DisplayData;
@@ -40,12 +51,18 @@ use anyhow::anyhow;
 use anyhow::Context;
 use base64::prelude::*;
 use crossbeam::channel::Sender;
+use harp::exec::r_sandbox;
 use harp::exec::RFunction;
 use harp::exec::RFunctionExt;
 use harp::object::RObject;
+use harp::raii::RLocalInteractive;
+use harp::raii::RLocalInterruptsSuspended;
 use libr::pDevDesc;
 use libr::pGEcontext;
 use libr::R_NilValue;
+use libr::Rboolean;
+use libr::Rboolean_FALSE;
+use libr::Rboolean_TRUE;
 use libr::SEXP;
 use serde_json::json;
 use stdext::result::ResultExt;
@@ -58,13 +75,27 @@ use crate::comm_handler::CommHandlerContext;
 use crate::console::Console;
 use crate::console::SessionMode;
 use crate::modules::ARK_ENVS;
+use crate::plots::device_state::DeviceState;
+use crate::plots::device_state::Notification;
 use crate::r_task;
+use crate::signals::interrupts_pending;
+use crate::signals::set_interrupts_pending;
 
 pub const PLOT_COMM_NAME: &str = "positron.plot";
 
 /// Perform R-side initialization of the graphics device.
 /// Must be called from the main R thread after Console is initialized.
-pub(crate) fn init_graphics_device() {
+pub(crate) fn init_graphics_device(session_mode: SessionMode) {
+    // In notebooks, don't declare our graphics device as interactive. If it
+    // were, `dev.interactive()` would be `TRUE` and `plot.lm()` and similar
+    // functions would prompt "Hit <Return> to see next plot" between pages. A
+    // notebook frontend has no good way to answer, so the user would see only
+    // the last page (posit-dev/positron#14534). Jupyter kernels such as
+    // IRkernel also use a non-interactive device.
+    if session_mode == SessionMode::Notebook {
+        return;
+    }
+
     // Declare our graphics device as interactive
     if let Err(err) = RFunction::from(".ps.graphics.register_as_interactive").call() {
         log::error!("Failed to register Ark graphics device as interactive: {err:?}");
@@ -76,6 +107,7 @@ pub(crate) fn init_graphics_device() {
 #[allow(non_snake_case)]
 struct WrappedDeviceCallbacks {
     activate: Cell<Option<unsafe extern "C-unwind" fn(pDevDesc)>>,
+    close: Cell<Option<unsafe extern "C-unwind" fn(pDevDesc)>>,
     deactivate: Cell<Option<unsafe extern "C-unwind" fn(pDevDesc)>>,
     holdflush: Cell<Option<unsafe extern "C-unwind" fn(pDevDesc, i32) -> i32>>,
     mode: Cell<Option<unsafe extern "C-unwind" fn(i32, pDevDesc)>>,
@@ -84,6 +116,12 @@ struct WrappedDeviceCallbacks {
 
 #[derive(Debug, Clone, Hash, PartialEq, Eq)]
 pub(crate) struct PlotId(String);
+
+impl PlotId {
+    pub(crate) fn new() -> Self {
+        Self(Uuid::new_v4().to_string())
+    }
+}
 
 /// Execution context captured when an execute request starts.
 /// Stored on the graphics device so it can be associated with plots created during execution.
@@ -94,9 +132,13 @@ struct ExecutionContext {
     code_location: Option<CodeLocation>,
     /// Render settings override from the execute request (e.g. Quarto sizing metadata).
     /// When `Some`, used instead of `DeviceContext::prerender_settings` for pre-rendering.
-    render_settings: Option<PlotRenderSettings>,
+    render_settings: Option<RenderSettings>,
     /// Intrinsic size from the execute request (e.g. Quarto's fig-width/fig-height in inches).
     intrinsic_size: Option<IntrinsicSize>,
+    /// The fig-width/fig-height the execute request set, before defaults
+    /// fill in a missing dimension. These take precedence over the
+    /// `ark.plot.width`/`ark.plot.height` options.
+    fig_size: FigSize,
 }
 
 /// Per-plot context captured at creation time.
@@ -123,43 +165,10 @@ pub(crate) struct DeviceContext {
     /// [IOPubMessage::UpdateDisplayData] to Jupyter frontends when plot events occur
     iopub_tx: Sender<IOPubMessage>,
 
-    /// Tracks whether the graphics device has any changes.
-    ///
-    /// Set to `true` if the device's `mode` ever flips to `1`, indicating some drawing
-    /// has occurred. Reset back to `false` once we've processed those changes.
-    has_changes: Cell<bool>,
-
-    /// Tracks whether or not the current plot page has ever been written to.
-    ///
-    /// Set to `true` in the [DeviceContext::new_page] hook. Set to `false` once we've
-    /// processed the changes on this page at least once.
-    is_new_page: Cell<bool>,
-
-    /// Tracks whether or not the graphics device is currently "drawing".
-    ///
-    /// Tracks the device's `mode`, where `mode == 1` means we are drawing,
-    /// and `mode == 0` means we stop drawing.
-    is_drawing: Cell<bool>,
-
-    /// Tracks whether or not we are allowed to render a plot
-    ///
-    /// When a new page event occurs, or when we finish executing R code, we record the
-    /// display list and send Positron a notification that we have new plot information to
-    /// display. When it responds, we actually render the plot and send it back to
-    /// Positron. If a user sets `dev.hold()`, then we refrain from actually responding
-    /// to that render request until an equivalent call to `dev.flush()` frees us.
-    ///
-    /// Tracks the device's holdflush `level`, where we simplify it to mean that `level <=
-    /// 0` means we can render, and `level > 0` means we cannot. Graphics devices should
-    /// return `0` as the `level` when we are free to render and the level should never go
-    /// negative, but we try to be extra safe.
-    should_render: Cell<bool>,
-
-    /// The ID associated with the current plot page.
-    ///
-    /// Used for looking up a recorded plot so we can replay it with different graphics
-    /// device specifications (i.e. for Positron's Plots pane).
-    id: RefCell<PlotId>,
+    /// The current page and the `dev.hold()` state. Together they decide
+    /// whether a plot change is sent to the frontend at once, or after
+    /// `dev.flush()` releases a hold.
+    state: RefCell<DeviceState>,
 
     /// Mapping of `PlotId` to comm ID, used for sending update events to
     /// existing plot comms via `CommOutgoingTx`.
@@ -175,7 +184,35 @@ pub(crate) struct DeviceContext {
     wrapped_callbacks: WrappedDeviceCallbacks,
 
     /// The settings used for pre-renderings of new plots.
-    prerender_settings: Cell<PlotRenderSettings>,
+    prerender_settings: Cell<RenderSettings>,
+
+    /// The Ark graphics device. Set when the device is created, cleared when
+    /// it is closed.
+    device: Cell<Option<libr::pGEDevDesc>>,
+
+    /// The last Plots pane size the frontend sent in a console session, in CSS
+    /// pixels. The Ark device's bounds follow it. `None` until the frontend
+    /// sends a size (always `None` in notebook sessions), in which case the
+    /// device keeps the size it was created with.
+    pane_size: Cell<Option<PlotSize>>,
+
+    /// The plot ID and render size of the last pre-render sent to the frontend.
+    /// Lets a caller skip rendering the same plot at the same size again.
+    last_prerender: RefCell<Option<(PlotId, PlotSize)>>,
+
+    /// The length of the Ark device's display list when `locate()` last
+    /// returned a point, if no new page started since. R records a
+    /// `locator()` call in the display list only when it returns, so while the
+    /// length is unchanged, the points `locator(type =)` draws between clicks
+    /// are not in a recording yet. See [DeviceContext::locate].
+    located_display_list_length: Cell<Option<isize>>,
+
+    /// The last mode R set with the `mode` hook. See [DeviceContext::hook_mode].
+    mode: Cell<i32>,
+
+    /// Whether we are replaying the display list after a Plots pane resize
+    /// (see [DeviceContext::set_pane_size]).
+    is_replaying: Cell<bool>,
 
     /// The current execution context from the active request. Pushed here when
     /// an execute request starts via `graphics_on_execute_request()`, cleared
@@ -188,9 +225,11 @@ pub(crate) struct DeviceContext {
     source_context_stack: RefCell<Vec<String>>,
 
     /// Snapshot the origin at draw time because `source()` can pop its context
-    /// before `process_changes()` runs. The snapshot is tagged with `PlotId` so a
-    /// stale origin can't be attributed to a later page.
-    pending_origin: RefCell<Option<(PlotId, Option<PlotOrigin>)>>,
+    /// before `process_changes()` runs. Snapshots are keyed by `PlotId` so a
+    /// stale origin can't be attributed to a later page, and so a held page
+    /// that opens a new plot at release keeps its own origin while the next
+    /// page is drawn (posit-dev/positron#16013).
+    pending_origins: RefCell<HashMap<PlotId, Option<PlotOrigin>>>,
 }
 
 impl std::fmt::Debug for DeviceContext {
@@ -203,16 +242,12 @@ impl DeviceContext {
     pub fn new(iopub_tx: Sender<IOPubMessage>) -> Self {
         Self {
             iopub_tx,
-            has_changes: Cell::new(false),
-            is_new_page: Cell::new(true),
-            is_drawing: Cell::new(false),
-            should_render: Cell::new(true),
-            id: RefCell::new(Self::new_id()),
+            state: RefCell::new(DeviceState::new()),
             comm_ids: RefCell::new(HashMap::new()),
             plot_contexts: RefCell::new(HashMap::new()),
             kind_counters: RefCell::new(HashMap::new()),
             wrapped_callbacks: WrappedDeviceCallbacks::default(),
-            prerender_settings: Cell::new(PlotRenderSettings {
+            prerender_settings: Cell::new(RenderSettings {
                 size: PlotSize {
                     width: 640,
                     height: 400,
@@ -220,14 +255,85 @@ impl DeviceContext {
                 pixel_ratio: 1.,
                 format: PlotRenderFormat::Png,
             }),
+            device: Cell::new(None),
+            pane_size: Cell::new(None),
+            last_prerender: RefCell::new(None),
+            located_display_list_length: Cell::new(None),
+            mode: Cell::new(0),
+            is_replaying: Cell::new(false),
             execution_context: RefCell::new(None),
             source_context_stack: RefCell::new(Vec::new()),
-            pending_origin: RefCell::new(None),
+            pending_origins: RefCell::new(HashMap::new()),
         }
     }
 
-    pub fn set_prerender_settings(&self, settings: PlotRenderSettings) {
+    pub fn set_prerender_settings(&self, settings: RenderSettings) {
         self.prerender_settings.replace(settings);
+    }
+
+    /// Make the Ark device follow the Plots pane size, so `dev.size()`,
+    /// `par("din")`, and grid report the size the plot is shown at.
+    ///
+    /// Only call this in console sessions: notebook plots are not sized by the
+    /// Plots pane. If the device doesn't exist yet, the size is applied when
+    /// it is created. If the bounds change at the top-level prompt, the display
+    /// list is replayed without plot events.
+    pub(crate) fn set_pane_size(&self, size: PlotSize) {
+        self.pane_size.set(Some(size));
+        if !self.resize_device(size) {
+            return;
+        }
+
+        // Replay only at the top-level prompt. At a nested prompt (`browser()`,
+        // a breakpoint, `readline()`), the code under the prompt may still be
+        // drawing, so the display list can be incomplete. The next
+        // `plot.new()` uses the new bounds.
+        match harp::session::r_n_frame() {
+            Ok(0) => {},
+            Ok(_) => return,
+            Err(err) => {
+                log::warn!("Can't determine if we're at top level, not replaying: {err:?}");
+                return;
+            },
+        }
+
+        // Replay the display list so base graphics recomputes its state (such
+        // as `par("din")`) for the new bounds. The replay runs R code, so it
+        // runs in a sandbox and errors are only logged: the user didn't ask
+        // for it. Not interactive, so `readline()` in replayed code returns at
+        // once (`r_read_console()` handles `browser()`). Created outside of
+        // `r_sandbox()` so that its `Drop` runs in a frame that an R longjump
+        // never crosses.
+        let _interactive = RLocalInteractive::new(false);
+        self.is_replaying.set(true);
+        let result =
+            r_sandbox(|| RFunction::from(".ps.graphics.replay_quietly").call()).and_then(|r| r);
+        self.is_replaying.set(false);
+        if let Err(err) = result {
+            log::warn!(
+                "Can't replay the display list after a resize: {:?}",
+                Redacted(&err)
+            );
+        }
+    }
+
+    /// Whether we are replaying the display list after a Plots pane resize.
+    /// While this is `true`, the plot hooks do nothing (the replay is not a
+    /// plot change) and the console returns EOF at nested prompts.
+    pub(crate) fn is_replaying(&self) -> bool {
+        self.is_replaying.get()
+    }
+
+    /// Set the Ark device's bounds to `size` (in CSS pixels). Returns `true`
+    /// if the bounds changed. Does nothing and returns `false` if there is no
+    /// Ark device. Never calls into R.
+    fn resize_device(&self, size: PlotSize) -> bool {
+        let Some(ge_device) = self.device.get() else {
+            return false;
+        };
+        // Safety: `device` is cleared in `callback_close()`, so it points to a
+        // live device.
+        unsafe { set_device_bounds(ge_device, size) }
     }
 
     /// Set the current execution context (called when an execute request starts)
@@ -236,15 +342,23 @@ impl DeviceContext {
         execution_id: String,
         code: String,
         code_location: Option<CodeLocation>,
-        render_settings: Option<PlotRenderSettings>,
+        render_settings: Option<RenderSettings>,
         intrinsic_size: Option<IntrinsicSize>,
+        fig_size: FigSize,
     ) {
+        // Between requests the frontend may have rendered plots again at
+        // other sizes, so the last pre-render may no longer be what it shows
+        self.last_prerender.replace(None);
+
+        self.located_display_list_length.replace(None);
+
         *self.execution_context.borrow_mut() = Some(ExecutionContext {
             execution_id,
             code,
             code_location,
             render_settings,
             intrinsic_size,
+            fig_size,
         });
     }
 
@@ -269,21 +383,11 @@ impl DeviceContext {
     }
 
     fn set_pending_origin(&self, origin: Option<PlotOrigin>) {
-        self.pending_origin.replace(Some((self.id(), origin)));
+        self.pending_origins.borrow_mut().insert(self.id(), origin);
     }
 
     fn has_pending_origin(&self) -> bool {
-        match self.pending_origin.borrow().as_ref() {
-            Some((page, _)) => *page == self.id(),
-            None => false,
-        }
-    }
-
-    /// Create a new id for this new plot page (from Positron's perspective)
-    /// and note that this is a new page
-    fn new_positron_page(&self) {
-        self.is_new_page.replace(true);
-        self.id.replace(Self::new_id());
+        self.pending_origins.borrow().contains_key(&self.id())
     }
 
     /// Deactivation hook
@@ -312,28 +416,69 @@ impl DeviceContext {
     /// ```
     #[tracing::instrument(level = "trace", skip_all)]
     fn hook_deactivate(self: &Rc<Self>, console: &Console) {
+        // `GEplayDisplayList()` selects the Ark device and then the previous
+        // device, so this runs on every replay
+        if self.is_replaying() {
+            return;
+        }
         self.process_changes(console);
     }
 
     #[tracing::instrument(level = "trace", skip_all, fields(level = %level))]
     fn hook_holdflush(self: &Rc<Self>, level: i32, console: &Console) {
-        // Be extra safe and check `level <= 0` rather than just `level == 0` in case
-        // our shadowed device returns a negative `level`
-        let is_released = level <= 0;
-        let was_rendering = self.should_render.replace(is_released);
+        if self.is_replaying() {
+            return;
+        }
 
-        // Flush deferred changes on hold→release transition
-        if !was_rendering && is_released {
-            self.process_changes(console);
+        // Open the held pages that the frontend hasn't seen before the hold is
+        // released. They come before the current page, and rendering them
+        // calls `process_changes()` again (it replays a recording on another
+        // device, which deactivates ours). While the device is still held, that
+        // nested call defers the current page instead of sending it first
+        // (posit-dev/positron#16013).
+        if level <= 0 {
+            self.process_held_new_pages(console);
+        }
+
+        let held_pages = self.state.borrow_mut().on_hold_level(level);
+        let Some(held_pages) = held_pages else {
+            return;
+        };
+
+        // The held pages are already out of the state, so the nested
+        // `process_changes()` calls that rendering causes can't send them
+        // twice. A new page's display or comm open can reach the frontend
+        // before an earlier page's update. Frontends match updates by display
+        // ID or comm ID, so this order is fine.
+        self.process_changes(console);
+
+        for notification in held_pages {
+            log::trace!("Processing held changes: {notification:?}");
+            self.send_notification(notification, console);
         }
     }
 
     #[tracing::instrument(level = "trace", skip_all, fields(mode = %mode))]
     fn hook_mode(&self, mode: i32) {
-        let is_drawing = mode != 0;
-        self.is_drawing.replace(is_drawing);
-        let old_has_changes = self.has_changes.get();
-        self.has_changes.replace(old_has_changes || is_drawing);
+        // A replay draws the existing plot again, it doesn't change it
+        if self.is_replaying() {
+            return;
+        }
+
+        // `mode == 1` means we are drawing, `mode == 0` means we stop drawing
+        let is_drawing = mode == 1;
+
+        // `identify()` draws its labels in mode 2 (graphical input), which
+        // isn't drawing mode. After each label it switches to mode 0 and back
+        // to 2, and it does that only when it drew a label. So a switch back
+        // to 2 between the clicks of one call means the call drew something.
+        let previous_mode = self.mode.replace(mode);
+        let drew_during_input = mode == 2 && previous_mode == 0 && self.is_between_clicks();
+
+        if !is_drawing && !drew_during_input {
+            return;
+        }
+        self.state.borrow_mut().on_draw();
 
         // Capture each page's origin before `source()` pops its context
         if is_drawing && !self.has_pending_origin() {
@@ -351,16 +496,26 @@ impl DeviceContext {
     /// [ps_graphics_before_plot_new()] instead.
     #[tracing::instrument(level = "trace", skip_all)]
     fn hook_new_page(&self) {
-        self.new_positron_page()
+        // A replay starts the existing page again, it isn't a new plot
+        if self.is_replaying() {
+            return;
+        }
+
+        self.state.borrow_mut().on_new_page();
+        self.located_display_list_length.replace(None);
+
+        // Only a held page that still opens a new plot needs its origin. Drop
+        // the rest, such as a page drawn entirely while held or a shown page
+        // that only got updates.
+        let state = self.state.borrow();
+        self.pending_origins
+            .borrow_mut()
+            .retain(|id, _| state.is_held_new_page(id));
     }
 
     fn id(&self) -> PlotId {
         // Refcell Safety: Short borrows in the file.
-        self.id.borrow().clone()
-    }
-
-    fn new_id() -> PlotId {
-        PlotId(Uuid::new_v4().to_string())
+        self.state.borrow().id().clone()
     }
 
     /// Capture the current execution context for a new plot.
@@ -399,14 +554,13 @@ impl DeviceContext {
     }
 
     /// Take the origin captured at drawing time for this page. Falls back to
-    /// capturing the origin now if the snapshot is missing or belongs to an
-    /// earlier page.
+    /// capturing the origin now if the page has no snapshot.
     fn take_pending_origin(&self, id: &PlotId, ctx: &ExecutionContext) -> Option<PlotOrigin> {
-        let pending = self.pending_origin.borrow_mut().take();
+        let pending = self.pending_origins.borrow_mut().remove(id);
 
         match pending {
-            Some((page, origin)) if page == *id => origin,
-            _ => self.capture_plot_origin(ctx),
+            Some(origin) => origin,
+            None => self.capture_plot_origin(ctx),
         }
     }
 
@@ -479,9 +633,68 @@ impl DeviceContext {
             PlotBackendRequest::Render(plot_meta) => {
                 log::trace!("PlotBackendRequest::Render");
 
+                // The frontend may show this render instead of our last
+                // pre-render, so `locate()` must not trust that one anymore
+                self.last_prerender.replace(None);
+
                 let mut pixel_ratio = plot_meta.pixel_ratio;
                 let size = match plot_meta.size {
-                    Some(size) => size,
+                    Some(RenderSize {
+                        width,
+                        height,
+                        unit: PlotUnit::Inches,
+                    }) => {
+                        // Physical sizes only make sense for vector formats,
+                        // where the page is exactly `width` x `height` inches
+                        // regardless of `pixel_ratio`
+                        if !matches!(
+                            plot_meta.format,
+                            PlotRenderFormat::Svg | PlotRenderFormat::Pdf
+                        ) {
+                            return Err(anyhow!(
+                                "Sizes in inches are only supported for vector formats (svg, pdf)"
+                            ));
+                        }
+
+                        let data = match self.render_plot(
+                            id,
+                            width,
+                            height,
+                            PlotUnit::Inches,
+                            pixel_ratio,
+                            plot_meta.format,
+                        ) {
+                            Ok(data) => data,
+                            Err(err) if Self::is_too_small_error(&err) => {
+                                return Err(Self::too_small_error(id, err));
+                            },
+                            Err(err) => return Err(err),
+                        };
+
+                        return Ok(PlotBackendReply::RenderReply(PlotResult {
+                            data,
+                            mime_type: Self::get_mime_type(&plot_meta.format).to_string(),
+                            settings: None,
+                        }));
+                    },
+                    Some(RenderSize {
+                        width,
+                        height,
+                        unit: PlotUnit::Pixels,
+                    }) => {
+                        // Pixel sizes are whole pixels, as they were when the
+                        // size was a `PlotSize` of integers
+                        if width.fract() != 0.0 || height.fract() != 0.0 {
+                            return Err(anyhow!(
+                                "Sizes in pixels must be whole numbers, got {width} x {height}"
+                            ));
+                        }
+
+                        PlotSize {
+                            width: width as i64,
+                            height: height as i64,
+                        }
+                    },
                     None => {
                         // No explicit size requested — use intrinsic size if available
                         let intrinsic = self
@@ -505,7 +718,7 @@ impl DeviceContext {
                     },
                 };
 
-                let settings = PlotRenderSettings {
+                let settings = RenderSettings {
                     size: PlotSize {
                         width: size.width,
                         height: size.height,
@@ -514,13 +727,19 @@ impl DeviceContext {
                     format: plot_meta.format,
                 };
 
-                let data = self.render_plot(id, &settings)?;
+                let data = match self.render_plot_with_settings(id, &settings) {
+                    Ok(data) => data,
+                    Err(err) if Self::is_too_small_error(&err) => {
+                        return Err(Self::too_small_error(id, err));
+                    },
+                    Err(err) => return Err(err),
+                };
                 let mime_type = Self::get_mime_type(&plot_meta.format);
 
                 Ok(PlotBackendReply::RenderReply(PlotResult {
                     data,
                     mime_type: mime_type.to_string(),
-                    settings: Some(settings),
+                    settings: Some(settings.into()),
                 }))
             },
         }
@@ -528,6 +747,7 @@ impl DeviceContext {
 
     #[tracing::instrument(level = "trace", skip(self))]
     fn on_plot_closed(&self, id: &PlotId) {
+        self.state.borrow_mut().on_plot_closed(id);
         self.comm_ids.borrow_mut().remove(id);
         self.plot_contexts.borrow_mut().remove(id);
 
@@ -536,12 +756,6 @@ impl DeviceContext {
             .call_in(ARK_ENVS.positron_ns)
         {
             log::error!("Can't clean up plot (id: {id}): {err:?}");
-        }
-
-        // If the currently active plot is closed, advance to a new Positron page
-        // See https://github.com/posit-dev/positron/issues/6702.
-        if self.id() == *id {
-            self.new_positron_page();
         }
     }
 
@@ -560,12 +774,11 @@ impl DeviceContext {
     /// Uses execution context stored via `graphics_on_execute_request()`.
     #[tracing::instrument(level = "trace", skip_all)]
     pub(crate) fn process_changes(self: &Rc<Self>, console: &Console) {
-        let id = self.id();
-
-        if !self.has_changes.get() {
-            log::trace!("No changes to process for plot `id` {id}");
+        let changed_page = self.state.borrow().changed_page().cloned();
+        let Some(id) = changed_page else {
+            log::trace!("No changes to process for plot `id` {}", self.id());
             return;
-        }
+        };
 
         log::trace!("Processing changes for plot `id` {id}");
 
@@ -583,22 +796,227 @@ impl DeviceContext {
         // plot(1) # Should get recorded with `id1`
         // plot(2) # Should record and overwrite `id1` because no new_page has been requested
         // ```
-        Self::record_plot(&id);
+        let recorded = Self::record_plot(&id);
 
-        if !self.should_render.get() {
-            // Keep `has_changes` set so we re-enter this branch after the hold
-            // is released (via `hook_holdflush`) and send the notification then.
+        // While held, the page keeps its changes, so `hook_holdflush()` sends
+        // it at release
+        let notification = self.state.borrow_mut().on_recorded(&id, recorded);
+        let Some(notification) = notification else {
             log::trace!("Deferring notification for plot `id` {id} (rendering held)");
+            return;
+        };
+
+        self.send_notification(notification, console);
+    }
+
+    /// Process outstanding plot changes before R waits for user input, for
+    /// example from `readline()`, `menu()`, or the `devAskNewPage()` prompt.
+    ///
+    /// When the device isn't held, this is [DeviceContext::process_changes].
+    /// When it is held, a page is sent only if it had changes drawn before the
+    /// hold, so `dev.hold()` keeps hiding pages that were drawn entirely while
+    /// held (posit-dev/positron#7680).
+    ///
+    /// The page is sent from its latest recording. In the `devAskNewPage()`
+    /// case, `before.plot.new` has already recorded the finished page and
+    /// nothing has been drawn since the hold. If there is no recording since
+    /// the hold, we record now, so drawing done while held on a page that was
+    /// partly drawn before the hold can appear at the prompt instead of at
+    /// `dev.flush()`.
+    ///
+    /// Earlier held pages that were drawn before the hold, but that the
+    /// frontend hasn't seen, open their plots first. A held plotting function
+    /// such as `plot.default()` can start a new page before the prompt, so
+    /// those pages are no longer the current page (posit-dev/positron#16013).
+    #[tracing::instrument(level = "trace", skip_all)]
+    pub(crate) fn process_changes_before_input(self: &Rc<Self>, console: &Console) {
+        if !self.state.borrow().is_held() {
+            self.process_changes(console);
             return;
         }
 
-        self.has_changes.replace(false);
+        self.process_held_new_pages(console);
 
-        if self.is_new_page.replace(false) {
+        let changes = self.state.borrow_mut().take_pre_hold_changes();
+        let Some(changes) = changes else {
+            return;
+        };
+
+        log::trace!(
+            "Sending pre-hold changes for plot `id` {} before input request",
+            changes.id
+        );
+
+        let recorded = !changes.needs_recording() || Self::record_plot(&changes.id);
+
+        let sent = self
+            .state
+            .borrow_mut()
+            .notify_pre_hold_changes(changes, recorded);
+        self.send_notification(sent.notification, console);
+        self.state
+            .borrow_mut()
+            .on_pre_hold_changes_sent(sent.redrawn);
+    }
+
+    /// Open the held pages that the frontend hasn't seen, while the device
+    /// stays held. Call this before the current page is sent, so the pages
+    /// reach the frontend in order.
+    fn process_held_new_pages(self: &Rc<Self>, console: &Console) {
+        let new_pages = self.state.borrow_mut().take_held_new_pages();
+        for id in new_pages {
+            log::trace!("Processing held new plot `id` {id}");
             self.process_new_plot(&id, console);
-        } else {
-            self.process_update_plot(&id, console);
         }
+    }
+
+    fn send_notification(self: &Rc<Self>, notification: Notification, console: &Console) {
+        match notification {
+            Notification::New(id) => self.process_new_plot(&id, console),
+            Notification::Update(id) => self.process_update_plot(&id, console),
+        }
+    }
+
+    /// Ask the frontend for the point the user clicks on the current plot, for
+    /// `locator()` and friends. See "Locator" in `doc/graphics-devices.md`.
+    ///
+    /// Before the request, the frontend gets the current page rendered at the
+    /// device size, so the fractions in the reply map to the device.
+    #[tracing::instrument(level = "trace", skip_all)]
+    pub(crate) fn locate(self: &Rc<Self>, console: &Console) -> anyhow::Result<LocateOutcome> {
+        if !self.should_use_dynamic_plots(console) {
+            return Ok(LocateOutcome::Finished);
+        }
+
+        // Replayed code that asks for a point, for example in `recordGraphics()`,
+        // must not wait for the user: the replay runs while the frontend waits
+        // for a resize to finish. Finish at once, as `readline()` does.
+        if self.is_replaying() {
+            log::trace!("Replaying the display list, not asking for a point");
+            return Ok(LocateOutcome::Finished);
+        }
+
+        // R renders the page in a top-level context. An interrupt during the
+        // render would end the render there and clear the interrupt, and the
+        // stdin thread has no request to cancel yet. So suspend interrupts
+        // while we prepare the page. An interrupt stays pending and ends
+        // `locator()` here.
+        let prepared = {
+            let _interrupts = RLocalInterruptsSuspended::new(true);
+            self.prepare_locate(console)
+        };
+        if interrupts_pending() {
+            return Ok(LocateOutcome::Interrupted);
+        }
+        let Some((comm_id, size)) = prepared else {
+            return Ok(LocateOutcome::Finished);
+        };
+
+        let Some(ui_comm) = console.ui_comm() else {
+            return Ok(LocateOutcome::Finished);
+        };
+        // The frontend takes clicks only on an image of this size, so the
+        // point maps to the device even if an older image is still shown
+        let request = UiFrontendRequest::LocatePlotPoint(LocatePlotPointParams {
+            plot_id: comm_id,
+            width: size.width,
+            height: size.height,
+        });
+
+        let outcome = match ui_comm.call_frontend_method_typed(request) {
+            Ok(Some(UiFrontendReply::LocatePlotPointReply(Some(point)))) => {
+                Ok(LocateOutcome::Point(point))
+            },
+            Ok(Some(UiFrontendReply::LocatePlotPointReply(None))) => Ok(LocateOutcome::Finished),
+            Ok(Some(reply)) => Err(anyhow!(
+                "Unexpected reply to `locate_plot_point`: {reply:?}"
+            )),
+            Ok(None) => Ok(LocateOutcome::Interrupted),
+            Err(err) => Err(err),
+        };
+
+        // Only a point continues the `locator()` call
+        let length = match outcome {
+            Ok(LocateOutcome::Point(_)) => self.display_list_length(),
+            _ => None,
+        };
+        self.located_display_list_length.replace(length);
+
+        outcome
+    }
+
+    /// Sends the page that `locate()` asks for a point on: the current page,
+    /// then a pre-render at the device size. Returns the plot comm ID and the
+    /// size of the image, or `None` if there is no image to click on.
+    fn prepare_locate(self: &Rc<Self>, console: &Console) -> Option<(String, PlotSize)> {
+        // On the second and later clicks of one `locator()` call, the only
+        // changes are the points or lines `locator(type =)` drew. They are not
+        // in the display list until `locator()` returns, so sending the page
+        // now would only render it again without them. Leave the page's
+        // changes in place so it is sent with them after `locator()` returns.
+        // The display list grows when `locator()` returns, so an unchanged
+        // length means we are still in the same call.
+        if !self.is_between_clicks() {
+            self.state.borrow_mut().on_locate();
+
+            // A `locator()` call in the same request as the plot runs before
+            // the end-of-request flush, so send the page now
+            self.process_changes_before_input(console);
+        }
+
+        let id = self.id();
+        let Some(comm_id) = self.comm_ids.borrow().get(&id).cloned() else {
+            // The frontend doesn't have this page, for example because
+            // `dev.hold()` hides it, so there is nothing to click on
+            log::trace!("No plot comm for plot `id` {id}, can't locate");
+            return None;
+        };
+
+        let prerender = self.prerender_settings.get();
+        let size = self.device_size().unwrap_or(prerender.size);
+
+        // `last_prerender` is cleared when an execute request starts, so a
+        // match means the frontend shows a pre-render of this page from this
+        // request at the device size. Pages are rendered again whenever they
+        // change, so it is current.
+        let is_sent = matches!(
+            &*self.last_prerender.borrow(),
+            Some((last_id, last_size)) if *last_id == id && *last_size == size
+        );
+        if !is_sent {
+            // Without a hold, the flush above recorded any changes, and only
+            // drawing between clicks is left to record. While held, keep
+            // sending the latest recording so we don't reveal drawing that the
+            // hold hides. The page keeps its changes either way, so it is sent
+            // again after `locator()` returns.
+            let needs_recording = {
+                let state = self.state.borrow();
+                !state.is_held() && state.changed_page().is_some()
+            };
+            if needs_recording {
+                Self::record_plot(&id);
+            }
+
+            // The frontend takes clicks only on an image of this size, and it
+            // can't ask for one while R waits here. Without the image the user
+            // could only finish, so finish now.
+            if !self.send_plot_update(&id, RenderSettings { size, ..prerender }) {
+                log::warn!("Can't send the plot image for plot `id` {id}, can't locate");
+                return None;
+            }
+        }
+
+        Some((comm_id, size))
+    }
+
+    /// Whether R is between the clicks of one `locator()`, `identify()`, or
+    /// `grid::grid.locator()` call: `locate()` returned a point, and the
+    /// display list hasn't grown since. R records the call in the display
+    /// list when it returns.
+    fn is_between_clicks(&self) -> bool {
+        self.located_display_list_length
+            .get()
+            .is_some_and(|length| Some(length) == self.display_list_length())
     }
 
     fn process_new_plot(self: &Rc<Self>, id: &PlotId, console: &Console) {
@@ -641,20 +1059,22 @@ impl DeviceContext {
             .render_settings
             .unwrap_or_else(|| self.prerender_settings.get());
 
-        let open_data = match self.render_plot(id, &settings) {
+        let open_data = match self.render_plot_with_settings(id, &settings) {
             Ok(pre_render) => {
                 let mime_type = Self::get_mime_type(&PlotRenderFormat::Png);
+                self.last_prerender
+                    .replace(Some((id.clone(), settings.size)));
 
                 let pre_render = PlotResult {
                     data: pre_render,
                     mime_type: mime_type.to_string(),
-                    settings: Some(settings),
+                    settings: Some(settings.into()),
                 };
 
                 serde_json::json!({ "pre_render": pre_render })
             },
             Err(err) => {
-                log::warn!("Can't pre-render plot: {err:?}");
+                log::warn!("Can't pre-render plot: {:?}", Redacted(&err));
                 serde_json::Value::Null
             },
         };
@@ -740,25 +1160,37 @@ impl DeviceContext {
 
     #[tracing::instrument(level = "trace", skip_all, fields(id = %id))]
     fn process_update_plot_positron(&self, id: &PlotId) {
+        self.send_plot_update(id, self.prerender_settings.get());
+    }
+
+    /// Pre-render plot `id` with `settings` and send it to the frontend as a
+    /// plot update event. Returns `true` if the update carries the
+    /// pre-render. If the render fails, the update has none, and the frontend
+    /// asks for a render itself.
+    #[tracing::instrument(level = "trace", skip_all, fields(id = %id))]
+    fn send_plot_update(&self, id: &PlotId, settings: RenderSettings) -> bool {
         log::trace!("Notifying Positron of plot update");
 
         let comm_id = match self.comm_ids.borrow().get(id).cloned() {
             Some(id) => id,
             None => {
                 log::error!("Can't find comm to update with id: {id}.");
-                return;
+                return false;
             },
         };
 
-        let settings = self.prerender_settings.get();
-        let update_params = match self.render_plot(id, &settings) {
+        let mut has_pre_render = false;
+        let update_params = match self.render_plot_with_settings(id, &settings) {
             Ok(pre_render) => {
+                has_pre_render = true;
                 let mime_type = Self::get_mime_type(&settings.format);
+                self.last_prerender
+                    .replace(Some((id.clone(), settings.size)));
 
                 let pre_render = PlotResult {
                     data: pre_render,
                     mime_type: mime_type.to_string(),
-                    settings: Some(settings),
+                    settings: Some(settings.into()),
                 };
 
                 UpdateParams {
@@ -766,21 +1198,23 @@ impl DeviceContext {
                 }
             },
             Err(err) => {
-                log::warn!("Can't pre-render plot update: {err:?}");
+                log::warn!("Can't pre-render plot update: {:?}", Redacted(&err));
                 UpdateParams { pre_render: None }
             },
         };
 
         let Some(value) = serde_json::to_value(PlotFrontendEvent::Update(update_params)).log_err()
         else {
-            return;
+            return false;
         };
 
         let outgoing_tx = CommOutgoingTx::new(comm_id, self.iopub_tx.clone());
         outgoing_tx
             .send(CommMsg::Data(value))
             .context(format!("Failed to send update message for id {id}."))
-            .log_err();
+            .log_err()
+            .is_some() &&
+            has_pre_render
     }
 
     #[tracing::instrument(level = "trace", skip_all, fields(id = %id))]
@@ -818,7 +1252,7 @@ impl DeviceContext {
         id: &PlotId,
         ctx: &ExecutionContext,
     ) -> Result<(serde_json::Value, serde_json::Value), anyhow::Error> {
-        let base = ctx.render_settings.unwrap_or(PlotRenderSettings {
+        let base = ctx.render_settings.unwrap_or(RenderSettings {
             size: PlotSize {
                 width: 800,
                 height: 600,
@@ -827,21 +1261,29 @@ impl DeviceContext {
             format: PlotRenderFormat::Png,
         });
 
-        let width = r_option_positive_f64("ark.plot.width")
-            .map(|w| (w * DEFAULT_DPI).round() as i64)
+        // Per dimension, the cell's fig size wins over the `ark.plot.*`
+        // option, which wins over the default size in `base`
+        let width = ctx
+            .fig_size
+            .width
+            .or_else(|| r_option_positive_f64("ark.plot.width"))
+            .map(|width| (width * DEFAULT_DPI).round() as i64)
             .unwrap_or(base.size.width);
-        let height = r_option_positive_f64("ark.plot.height")
-            .map(|h| (h * DEFAULT_DPI).round() as i64)
+        let height = ctx
+            .fig_size
+            .height
+            .or_else(|| r_option_positive_f64("ark.plot.height"))
+            .map(|height| (height * DEFAULT_DPI).round() as i64)
             .unwrap_or(base.size.height);
         let pixel_ratio = r_option_positive_f64("ark.plot.pixel_ratio").unwrap_or(base.pixel_ratio);
 
-        let settings = PlotRenderSettings {
+        let settings = RenderSettings {
             size: PlotSize { width, height },
             pixel_ratio,
             format: base.format,
         };
 
-        let data = unwrap!(self.render_plot(id, &settings), Err(error) => {
+        let data = unwrap!(self.render_plot_with_settings(id, &settings), Err(error) => {
             return Err(anyhow!("Failed to render plot with id {id} due to: {error}."));
         });
 
@@ -859,16 +1301,44 @@ impl DeviceContext {
         Ok((data, metadata))
     }
 
+    /// Render a plot at a pixel size
+    fn render_plot_with_settings(
+        &self,
+        id: &PlotId,
+        settings: &RenderSettings,
+    ) -> anyhow::Result<String> {
+        self.render_plot(
+            id,
+            settings.size.width as f64,
+            settings.size.height as f64,
+            PlotUnit::Pixels,
+            settings.pixel_ratio,
+            settings.format,
+        )
+    }
+
     #[tracing::instrument(level = "trace", skip(self))]
-    fn render_plot(&self, id: &PlotId, settings: &PlotRenderSettings) -> anyhow::Result<String> {
+    fn render_plot(
+        &self,
+        id: &PlotId,
+        width: f64,
+        height: f64,
+        unit: PlotUnit,
+        pixel_ratio: f64,
+        format: PlotRenderFormat,
+    ) -> anyhow::Result<String> {
         log::trace!("Rendering plot");
 
         let image_path: String = RFunction::from(".ps.graphics.render_plot_from_recording")
             .param("id", id)
-            .param("width", RObject::try_from(settings.size.width)?)
-            .param("height", RObject::try_from(settings.size.height)?)
-            .param("pixel_ratio", settings.pixel_ratio)
-            .param("format", settings.format.to_string())
+            .param("width", width)
+            .param("height", height)
+            .param("pixel_ratio", pixel_ratio)
+            .param("format", format.to_string())
+            .param("unit", match unit {
+                PlotUnit::Pixels => "pixels",
+                PlotUnit::Inches => "inches",
+            })
             .call()?
             .try_into()
             .map_err(|err: harp::Error| anyhow!("Failed to render plot with `id` {id}: {err:?}"))?;
@@ -884,6 +1354,36 @@ impl DeviceContext {
         let data = BASE64_STANDARD_NO_PAD.encode(buffer);
 
         Ok(data)
+    }
+
+    /// The reply for a render that failed because the plot doesn't fit the
+    /// requested size, with the `PlotTooSmall` code so the frontend can say so.
+    fn too_small_error(id: &PlotId, err: anyhow::Error) -> anyhow::Error {
+        RpcError {
+            code: JsonRpcErrorCode::PlotTooSmall,
+            message: format!("Plot {id} is too small to render: {err}"),
+        }
+        .into()
+    }
+
+    /// Whether a render failed because the plot doesn't fit the requested size.
+    fn is_too_small_error(err: &anyhow::Error) -> bool {
+        let Some(harp::Error::TryCatchError(err)) = err.downcast_ref::<harp::Error>() else {
+            return false;
+        };
+
+        let is_too_small = RFunction::from(".ps.graphics.is_too_small_message")
+            .param("message", err.message.as_str())
+            .call()
+            .and_then(|result| result.to::<bool>());
+
+        match is_too_small {
+            Ok(is_too_small) => is_too_small,
+            Err(err) => {
+                log::warn!("Failed to classify plot render error: {:?}", Redacted(&err));
+                false
+            },
+        }
     }
 
     #[tracing::instrument(level = "trace", skip_all, fields(id = %id))]
@@ -905,6 +1405,17 @@ impl DeviceContext {
             },
         }
     }
+}
+
+/// The result of [DeviceContext::locate]
+#[derive(Debug)]
+pub(crate) enum LocateOutcome {
+    /// The user clicked this point
+    Point(PlotPoint),
+    /// The user finished without a click, or there is nothing to click on
+    Finished,
+    /// An interrupt cancelled the request
+    Interrupted,
 }
 
 /// Per-plot comm handler registered in Console's comm table.
@@ -966,6 +1477,88 @@ macro_rules! with_device {
     }};
 }
 
+/// Set the bounds of `ge_device` to `size` (in CSS pixels). Returns `true` if
+/// the bounds changed.
+///
+/// Converts through inches with the device's own `ipr`, so this is correct for
+/// any device units. A pane of `w` CSS pixels is `w / DEFAULT_DPI` inches,
+/// the same size the plot is rendered at (see `finalize_device_arguments()`).
+/// Keeps the device's y direction (`bottom > top` for devices whose y axis
+/// points down).
+///
+/// Only the bounds change. The wrapped device keeps its internal canvas, which
+/// is fine because nothing reads the shadow device's pixels: we render plots on
+/// a separate device.
+unsafe fn set_device_bounds(ge_device: libr::pGEDevDesc, size: PlotSize) -> bool {
+    let width = size.width as f64 / DEFAULT_DPI;
+    let height = size.height as f64 / DEFAULT_DPI;
+
+    let changed;
+    with_device!(ge_device, |_ge_device, device| {
+        let right = (*device).left + width / (*device).ipr[0];
+        let delta_y = height / (*device).ipr[1];
+        let (bottom, top) = if (*device).bottom >= (*device).top {
+            ((*device).top + delta_y, (*device).top)
+        } else {
+            ((*device).bottom, (*device).bottom + delta_y)
+        };
+
+        changed = right != (*device).right || bottom != (*device).bottom || top != (*device).top;
+
+        (*device).right = right;
+        (*device).bottom = bottom;
+        (*device).top = top;
+    });
+    changed
+}
+
+// Defined after `with_device!()`, which it uses.
+impl DeviceContext {
+    /// The length of the Ark device's display list, or `None` if there is no
+    /// Ark device. Doesn't allocate or longjump.
+    fn display_list_length(&self) -> Option<isize> {
+        let ge_device = self.device.get()?;
+        let length;
+        // Safety: `device` is cleared in `callback_close()`, so it points to a
+        // live device. `Rf_xlength()` only walks the pairlist.
+        unsafe {
+            with_device!(ge_device, |ge_device, _device| {
+                length = libr::Rf_xlength((*ge_device).displayList) as isize;
+            });
+        }
+        Some(length)
+    }
+
+    /// The Ark device's size in CSS pixels, or `None` if there is no Ark
+    /// device. The inverse of `set_device_bounds()`. Never calls into R.
+    pub(crate) fn device_size(&self) -> Option<PlotSize> {
+        let ge_device = self.device.get()?;
+        let size;
+        // Safety: `device` is cleared in `callback_close()`, so it points to a
+        // live device.
+        unsafe {
+            with_device!(ge_device, |_ge_device, device| {
+                let width = ((*device).right - (*device).left).abs() * (*device).ipr[0];
+                let height = ((*device).bottom - (*device).top).abs() * (*device).ipr[1];
+                size = Some(PlotSize {
+                    width: (width * DEFAULT_DPI).round() as i64,
+                    height: (height * DEFAULT_DPI).round() as i64,
+                });
+            });
+        }
+        size
+    }
+}
+
+/// Whether `ge_device` wraps the device `dev`
+unsafe fn is_device(ge_device: libr::pGEDevDesc, dev: pDevDesc) -> bool {
+    let is_device;
+    with_device!(ge_device, |_ge_device, device| {
+        is_device = device as pDevDesc == dev;
+    });
+    is_device
+}
+
 impl Display for PlotId {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         self.0.fmt(f)
@@ -985,16 +1578,10 @@ impl From<&PlotId> for RObject {
 }
 
 /// Default DPI for converting inches to pixels.
-/// Matches R's default: 96 on macOS, 72 on Linux/Windows.
+/// Matches the logical screen DPI at 100% display scaling on all platforms, and
+/// matches RStudio. High-DPI scaling is applied separately via `pixel_ratio`.
 /// See `default_resolution_in_pixels_per_inch()` in graphics.R.
-const DEFAULT_DPI: f64 = if cfg!(target_os = "macos") {
-    96.0
-} else {
-    72.0
-};
-
-/// Default aspect ratio (width:height) used when only output_width_px is provided.
-const DEFAULT_ASPECT_RATIO: f64 = 4.0 / 3.0;
+const DEFAULT_DPI: f64 = 96.0;
 
 /// Target DPI for rendering inch-based intrinsic sizes (e.g. Quarto figures).
 /// Quarto's HTML default renders figures at `fig-dpi` (96) scaled by
@@ -1046,50 +1633,80 @@ impl IntrinsicSizeExt for IntrinsicSize {
     }
 }
 
+/// The settings Ark renders a plot at. Unlike the comm's `PlotRenderSettings`,
+/// the size is always known.
+#[derive(Copy, Clone, Debug, PartialEq)]
+pub(crate) struct RenderSettings {
+    pub size: PlotSize,
+    pub pixel_ratio: f64,
+    pub format: PlotRenderFormat,
+}
+
+impl From<RenderSettings> for PlotRenderSettings {
+    fn from(settings: RenderSettings) -> Self {
+        Self {
+            size: Some(settings.size),
+            pixel_ratio: settings.pixel_ratio,
+            format: settings.format,
+        }
+    }
+}
+
+impl TryFrom<PlotRenderSettings> for RenderSettings {
+    type Error = anyhow::Error;
+
+    fn try_from(settings: PlotRenderSettings) -> anyhow::Result<Self> {
+        let Some(size) = settings.size else {
+            return Err(anyhow!(
+                "Ark can't pre-render plots without a size: {settings:?}"
+            ));
+        };
+        Ok(Self {
+            size,
+            pixel_ratio: settings.pixel_ratio,
+            format: settings.format,
+        })
+    }
+}
+
 trait FromExecuteRequest: Sized {
     fn from_execute_request(req: &ExecuteRequestPositron) -> Option<Self>;
 }
 
-impl FromExecuteRequest for PlotRenderSettings {
+impl FromExecuteRequest for RenderSettings {
     /// Create render settings from an execute request's Positron metadata.
     ///
     /// If `fig_width` and/or `fig_height` is set (Quarto), returns settings
     /// with size in logical pixels (inches * DPI). Either dimension may be set
     /// alone; the missing one falls back to the Quarto default.
     ///
-    /// Otherwise if `output_width_px` is set, returns settings at that width
-    /// with a 4:3 aspect ratio.
+    /// Otherwise if `output_width_px` is set (inline output in Quarto or a
+    /// notebook), returns settings at the Quarto default figure size. The
+    /// width itself is ignored so plots don't grow with the editor
+    /// (posit-dev/positron#15260); the frontend scales them down to fit
+    /// narrower outputs.
     ///
     /// Sizes are in CSS/logical pixels. The R rendering layer handles physical
     /// pixel scaling via the separate `pixel_ratio` parameter.
     fn from_execute_request(req: &ExecuteRequestPositron) -> Option<Self> {
         let pixel_ratio = req.output_pixel_ratio.unwrap_or(1.0);
 
-        if let Some((width, height)) = requested_fig_size(req) {
-            return Some(Self {
-                size: PlotSize {
-                    width: (width * DEFAULT_DPI).round() as i64,
-                    height: (height * DEFAULT_DPI).round() as i64,
-                },
-                pixel_ratio,
-                format: PlotRenderFormat::Png,
-            });
-        }
+        let is_inline_output = req.output_width_px.is_some_and(|width_px| width_px > 0.0);
 
-        if let Some(width_px) = req.output_width_px {
-            if width_px > 0.0 {
-                return Some(Self {
-                    size: PlotSize {
-                        width: width_px.round() as i64,
-                        height: (width_px / DEFAULT_ASPECT_RATIO).round() as i64,
-                    },
-                    pixel_ratio,
-                    format: PlotRenderFormat::Png,
-                });
-            }
-        }
+        let (width, height) = match requested_fig_size(req) {
+            Some(fig_size) => fig_size,
+            None if is_inline_output => (DEFAULT_FIG_WIDTH, DEFAULT_FIG_HEIGHT),
+            None => return None,
+        };
 
-        None
+        Some(Self {
+            size: PlotSize {
+                width: (width * DEFAULT_DPI).round() as i64,
+                height: (height * DEFAULT_DPI).round() as i64,
+            },
+            pixel_ratio,
+            format: PlotRenderFormat::Png,
+        })
     }
 }
 
@@ -1116,8 +1733,7 @@ impl FromExecuteRequest for IntrinsicSize {
 /// non-positive) dimension falls back to the Quarto default. Returns `None`
 /// when neither dimension is set.
 fn requested_fig_size(req: &ExecuteRequestPositron) -> Option<(f64, f64)> {
-    let width = req.fig_width.filter(|width| *width > 0.0);
-    let height = req.fig_height.filter(|height| *height > 0.0);
+    let FigSize { width, height } = FigSize::from_execute_request(req);
 
     if width.is_none() && height.is_none() {
         return None;
@@ -1129,13 +1745,32 @@ fn requested_fig_size(req: &ExecuteRequestPositron) -> Option<(f64, f64)> {
     ))
 }
 
-/// Compute render settings and intrinsic size from execute request metadata.
+/// The `fig-width`/`fig-height` an execute request set, in inches, with no
+/// defaults filled in. A non-positive dimension counts as unset.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct FigSize {
+    width: Option<f64>,
+    height: Option<f64>,
+}
+
+impl FigSize {
+    fn from_execute_request(req: &ExecuteRequestPositron) -> Self {
+        Self {
+            width: req.fig_width.filter(|width| *width > 0.0),
+            height: req.fig_height.filter(|height| *height > 0.0),
+        }
+    }
+}
+
+/// Compute render settings, intrinsic size, and the requested fig size from
+/// execute request metadata.
 pub(crate) fn compute_plot_overrides(
     req: &ExecuteRequestPositron,
-) -> (Option<PlotRenderSettings>, Option<IntrinsicSize>) {
+) -> (Option<RenderSettings>, Option<IntrinsicSize>, FigSize) {
     (
-        PlotRenderSettings::from_execute_request(req),
+        RenderSettings::from_execute_request(req),
         IntrinsicSize::from_execute_request(req),
+        FigSize::from_execute_request(req),
     )
 }
 
@@ -1204,7 +1839,8 @@ unsafe extern "C-unwind" fn callback_holdflush(dev: pDevDesc, level_delta: i32) 
 
 // mode = 0, graphics off
 // mode = 1, graphics on
-// mode = 2, graphical input on (ignored by most drivers)
+// mode = 2, graphical input on (ignored by most drivers). It is not a plot
+// change, so `hook_mode()` treats only mode 1 as drawing.
 #[tracing::instrument(level = "trace", skip_all, fields(mode = %mode))]
 unsafe extern "C-unwind" fn callback_mode(mode: i32, dev: pDevDesc) {
     log::trace!("Entering callback_mode");
@@ -1226,6 +1862,134 @@ unsafe extern "C-unwind" fn callback_new_page(dd: pGEcontext, dev: pDevDesc) {
         callback(dd, dev);
     }
     dc.hook_new_page();
+}
+
+#[tracing::instrument(level = "trace", skip_all)]
+unsafe extern "C-unwind" fn callback_close(dev: pDevDesc) {
+    log::trace!("Entering callback_close");
+
+    let dc = Console::get().device_context();
+
+    // R's `removeDevice()` calls `close` before `GEdestroyDevDesc()`, so the
+    // stored device is still valid here
+    if let Some(ge_device) = dc.device.get() {
+        if is_device(ge_device, dev) {
+            dc.device.set(None);
+        }
+    }
+
+    if let Some(callback) = dc.wrapped_callbacks.close.get() {
+        callback(dev);
+    }
+}
+
+/// Size callback
+///
+/// Reports the bounds of `dev`, which follow the Plots pane (see
+/// [DeviceContext::set_pane_size]). `dev.size()` and grid read the device size
+/// through this callback. We never call the wrapped device's `size`, because it
+/// reports the fixed size the device was created with.
+#[tracing::instrument(level = "trace", skip_all)]
+unsafe extern "C-unwind" fn callback_size(
+    left: *mut f64,
+    right: *mut f64,
+    bottom: *mut f64,
+    top: *mut f64,
+    dev: pDevDesc,
+) {
+    // The bounds are the first fields of every `DevDesc` version
+    let bounds = dev as *mut libr::DevDescBounds;
+    *left = (*bounds).left;
+    *right = (*bounds).right;
+    *bottom = (*bounds).bottom;
+    *top = (*bounds).top;
+}
+
+/// Locator callback
+///
+/// Used by `locator()`, `identify()`, and `grid::grid.locator()`. Asks the
+/// frontend for a click on the current plot (see [DeviceContext::locate]).
+/// Returns `FALSE` when the user finishes, which ends `locator()` with the
+/// points so far.
+unsafe extern "C-unwind" fn callback_locator(x: *mut f64, y: *mut f64, dev: pDevDesc) -> Rboolean {
+    log::trace!("Entering callback_locator");
+
+    match locate_device_point(dev) {
+        DevicePoint::Point(point_x, point_y) => {
+            *x = point_x;
+            *y = point_y;
+            Rboolean_TRUE
+        },
+        DevicePoint::Finished => Rboolean_FALSE,
+        DevicePoint::Interrupted => {
+            // `locator()` returns normally after `FALSE`, so without this the
+            // rest of the input would run. Raise the interrupt here. Amalthea
+            // cancels the frontend request before it signals R, so wait for
+            // the interrupt to be pending. If we marked it pending ourselves,
+            // the signal could arrive after we raised it and interrupt the
+            // code that runs next.
+            //
+            // This longjumps out of the callback, which is why
+            // `locate_device_point()` returns plain values: no destructor is
+            // skipped, and no `Console` reference is alive while
+            // `R_ProcessEvents()` borrows the console mutably.
+            wait_for_pending_interrupt();
+            libr::R_CheckUserInterrupt();
+            Rboolean_FALSE
+        },
+    }
+}
+
+/// Waits for the interrupt that cancelled a frontend request to reach R. The
+/// interrupt handler marks it pending right after Amalthea cancels the
+/// request. If that doesn't happen within a second, marks it pending itself,
+/// so the interrupt is never lost.
+fn wait_for_pending_interrupt() {
+    let deadline = Instant::now() + Duration::from_secs(1);
+    while !interrupts_pending() {
+        if Instant::now() >= deadline {
+            log::warn!("Interrupt not pending after a locator request was interrupted");
+            set_interrupts_pending(true);
+            return;
+        }
+        thread::sleep(Duration::from_millis(1));
+    }
+}
+
+/// A point from [DeviceContext::locate] in device coordinates. Holds no values
+/// with destructors, see [callback_locator].
+enum DevicePoint {
+    Point(f64, f64),
+    Finished,
+    Interrupted,
+}
+
+unsafe fn locate_device_point(dev: pDevDesc) -> DevicePoint {
+    let console = Console::get();
+    let dc = Rc::clone(console.device_context());
+
+    match dc.locate(console) {
+        Ok(LocateOutcome::Point(point)) if point.x.is_finite() && point.y.is_finite() => {
+            // Convert fractions of the plot image to device coordinates. The
+            // bounds are the first fields of every `DevDesc` version. `top` is
+            // the device coordinate of the top edge, so this is correct for
+            // either y direction.
+            let bounds = dev as *mut libr::DevDescBounds;
+            let x = (*bounds).left + point.x * ((*bounds).right - (*bounds).left);
+            let y = (*bounds).top + point.y * ((*bounds).bottom - (*bounds).top);
+            DevicePoint::Point(x, y)
+        },
+        Ok(LocateOutcome::Point(_)) => {
+            log::warn!("Ignoring non-finite plot point from the frontend");
+            DevicePoint::Finished
+        },
+        Ok(LocateOutcome::Finished) => DevicePoint::Finished,
+        Ok(LocateOutcome::Interrupted) => DevicePoint::Interrupted,
+        Err(err) => {
+            log::warn!("Can't locate a point on the plot: {:?}", Redacted(&err));
+            DevicePoint::Finished
+        },
+    }
 }
 
 unsafe fn ps_graphics_device_impl() -> anyhow::Result<SEXP> {
@@ -1266,7 +2030,31 @@ unsafe fn ps_graphics_device_impl() -> anyhow::Result<SEXP> {
 
         wrapped_callbacks.newPage.replace((*device).newPage);
         (*device).newPage = Some(callback_new_page);
+
+        wrapped_callbacks.close.replace((*device).close);
+        (*device).close = Some(callback_close);
+
+        // Not wrapped: we report our own bounds, see `callback_size()`
+        (*device).size = Some(callback_size);
+
+        // Not wrapped: the wrapped devices write to files and have no usable
+        // locator. `haveLocator` is 2 for "yes" and 1 for "no". Only console
+        // sessions have a Plots pane to click on.
+        (*device).locator = Some(callback_locator);
+        (*device).haveLocator = match Console::get().session_mode() {
+            SessionMode::Console => 2,
+            _ => 1,
+        };
     });
+
+    let dc = Console::get().device_context();
+    dc.device.set(Some(ge_device));
+
+    // Apply a pane size that arrived before the device was created. Without
+    // one, keep the device's own size.
+    if let Some(size) = dc.pane_size.get() {
+        dc.resize_device(size);
+    }
 
     Ok(R_NilValue)
 }
@@ -1284,11 +2072,11 @@ unsafe extern "C-unwind" fn ps_graphics_device() -> anyhow::Result<SEXP> {
 /// Hook applied by `plot.new()` and `grid::grid.newpage()`
 ///
 /// The timing of this hook is particularly important. If we advance to the new page, then
-/// when we drop into our [DeviceContext::new_page] hook it will be too late for us to
+/// when we drop into our [DeviceContext::hook_new_page] hook it will be too late for us to
 /// record any changes because the display list we record gets cleared before our hook is
 /// called.
 ///
-/// It is also worth noting that we don't always drop into our [DeviceContext::new_page]
+/// It is also worth noting that we don't always drop into our [DeviceContext::hook_new_page]
 /// hook after a call to `plot.new()` (and, therefore, after this hook is called). With
 /// this:
 ///
@@ -1299,7 +2087,7 @@ unsafe extern "C-unwind" fn ps_graphics_device() -> anyhow::Result<SEXP> {
 /// ```
 ///
 /// When running `plot(2:20)` the internal `plot.new()` will trigger this hook, but will
-/// not trigger a [DeviceContext::new_page] hook. That's correct, as it gives us a chance
+/// not trigger a [DeviceContext::hook_new_page] hook. That's correct, as it gives us a chance
 /// to record the intermediate plot, and then after `plot(2:20)` finishes it overwrites
 /// that intermediate plot since we are still on the same plot page with the same plot
 /// `id`.
@@ -1387,6 +2175,19 @@ fn ps_graphics_pop_source_context(console: &Console) -> anyhow::Result<SEXP> {
     Ok(harp::r_null())
 }
 
+/// Replay the Ark device's display list. Called only from
+/// `.ps.graphics.replay_quietly()`, see [DeviceContext::set_pane_size].
+#[harp::register]
+unsafe extern "C-unwind" fn ps_graphics_play_display_list() -> anyhow::Result<SEXP> {
+    let Some(ge_device) = Console::get().device_context().device.get() else {
+        return Ok(R_NilValue);
+    };
+    // The replay evaluates R code, so catch R errors here rather than
+    // longjumping over this Rust frame
+    harp::try_catch(|| libr::GEplayDisplayList(ge_device))?;
+    Ok(R_NilValue)
+}
+
 /// Returns the default DPI for the current OS.
 /// Called from R to avoid duplicating OS-detection logic.
 #[harp::register]
@@ -1411,11 +2212,57 @@ fn r_option_positive_f64(name: &str) -> Option<f64> {
 
 #[cfg(test)]
 mod tests {
+    use amalthea::comm::plot_comm::RenderParams;
+
     use super::*;
 
     fn test_device_context() -> DeviceContext {
         let (tx, _rx) = crossbeam::channel::unbounded();
         DeviceContext::new(tx)
+    }
+
+    #[test]
+    fn test_render_settings_need_a_size() {
+        let size = PlotSize {
+            width: 400,
+            height: 300,
+        };
+        let settings = PlotRenderSettings {
+            size: Some(size),
+            pixel_ratio: 2.0,
+            format: PlotRenderFormat::Png,
+        };
+        let converted = RenderSettings::try_from(settings).unwrap();
+        assert_eq!(converted.size, size);
+        assert_eq!(PlotRenderSettings::from(converted), settings);
+
+        let unsized_settings = PlotRenderSettings {
+            size: None,
+            ..settings
+        };
+        assert!(RenderSettings::try_from(unsized_settings).is_err());
+    }
+
+    #[test]
+    fn test_render_request_invalidates_last_prerender() {
+        let dc = test_device_context();
+        let id = PlotId(String::from("plot-1"));
+        let size = PlotSize {
+            width: 400,
+            height: 300,
+        };
+        dc.last_prerender.replace(Some((id.clone(), size)));
+
+        // Without a size or an intrinsic size the render fails before calling
+        // into R, after the frontend asked for it
+        let request = PlotBackendRequest::Render(RenderParams {
+            size: None,
+            pixel_ratio: 1.0,
+            format: PlotRenderFormat::Png,
+            preview: None,
+        });
+        assert!(dc.handle_rpc(request, &id).is_err());
+        assert!(dc.last_prerender.borrow().is_none());
     }
 
     #[test]
@@ -1438,6 +2285,7 @@ mod tests {
             None,
             None,
             None,
+            FigSize::default(),
         );
 
         let ctx = dc.capture_execution_context();
@@ -1454,11 +2302,24 @@ mod tests {
             None,
             None,
             None,
+            FigSize::default(),
         );
         dc.clear_execution_context();
 
         let ctx = dc.capture_execution_context();
         assert_eq!(ctx.execution_id, "");
         assert_eq!(ctx.code, "");
+    }
+
+    #[test]
+    fn test_hook_mode_input_is_not_a_change() {
+        let dc = test_device_context();
+
+        // Mode 2 is graphical input (`locator()`), not drawing
+        dc.hook_mode(2);
+        assert_eq!(dc.state.borrow().changed_page(), None);
+
+        dc.hook_mode(1);
+        assert_eq!(dc.state.borrow().changed_page(), Some(&dc.id()));
     }
 }

@@ -2016,7 +2016,7 @@ fn s7_property_names(x: SEXP) -> Vec<String> {
 }
 
 /// The property specifications are a named list stored in the `properties`
-/// attribute of the class object.
+/// attribute of the class object (see [s7_class]).
 fn s7_property_specs(x: SEXP) -> Option<RObject> {
     let class = s7_class(x)?;
     let specs = class.get_attribute("properties")?;
@@ -2032,16 +2032,20 @@ fn s7_property_specs(x: SEXP) -> Option<RObject> {
 /// reference reads a variable S7 assigned in it, so it loads no package.
 ///
 /// If S7 isn't loaded, the class is read from the attributes only, which
-/// finds the class of objects made before S7 1.0. A reference is not
-/// resolved, so other objects are shown without properties.
+/// resolving the class reference without loading the namespace.
 fn s7_class(x: SEXP) -> Option<RObject> {
     let class = if s7_is_loaded() {
         RFunction::new("S7", "S7_class").add(x).call().log_err()?
     } else {
         let object = RObject::view(x);
-        object
-            .get_attribute("_S7_class")
-            .or_else(|| object.get_attribute("S7_class"))?
+        if let Some(reference) = object.get_attribute("_S7_class") {
+            if r_typeof(reference.sexp) != ENVSXP {
+                return None;
+            }
+            Environment::view(reference.sexp).get("class").ok()?
+        } else {
+            object.get_attribute("S7_class")?
+        }
     };
     r_inherits(class.sexp, "S7_class").then_some(class)
 }
@@ -2164,9 +2168,9 @@ fn s7_data(x: SEXP) -> Option<RObject> {
 /// such as `"factor"` or `c("POSIXct", "POSIXt")`. Returns `None` if the
 /// object extends a base type or no parent at all.
 ///
-/// The parent chain starts at the class of the object and follows the
-/// `parent` attribute of each S7 class. An S3 parent is an `S7_S3_class`, a
-/// list with the class vector in its `class` element.
+/// The parent chain starts at the S7 class of the object (see [s7_class]) and
+/// follows the `parent` attribute of each S7 class. An S3 parent is an
+/// `S7_S3_class`, a list with the class vector in its `class` element.
 fn s7_s3_parent_class(x: SEXP) -> Option<RObject> {
     let mut class = s7_class(x)?;
     while r_inherits(class.sexp, "S7_class") {
@@ -3029,6 +3033,7 @@ mod tests {
             let path = vec![String::from("x")];
             let fields = PositronVariable::inspect(env.clone(), &path).unwrap();
             assert_eq!(fields[0].display_name, ".data");
+            assert_eq!(fields[1].display_name, "tag");
             let path = vec![String::from("x"), fields[0].access_key.clone()];
             PositronVariable::inspect(env.clone(), &path).unwrap();
             assert!(!is_loaded());

@@ -69,6 +69,21 @@ pub struct PlotSize {
 	pub width: i64
 }
 
+/// The requested size of a rendered plot, with its unit
+#[derive(Copy, Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct RenderSize {
+	/// The width of the plot, in the given unit. Pixel sizes are integers.
+	pub width: f64,
+
+	/// The height of the plot, in the given unit. Pixel sizes are integers.
+	pub height: f64,
+
+	/// The unit of measurement of the plot's dimensions. Inches are valid
+	/// only for vector formats (svg, pdf); the pixel_ratio does not scale an
+	/// inch size.
+	pub unit: PlotUnit
+}
+
 /// The origin (source) of a plot
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct PlotOrigin {
@@ -100,8 +115,9 @@ pub struct PlotRange {
 /// The settings used to render the plot
 #[derive(Copy, Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct PlotRenderSettings {
-	/// Plot size to render the plot to
-	pub size: PlotSize,
+	/// Plot size to render the plot to. If not provided, the plot is rendered
+	/// at its intrinsic size.
+	pub size: Option<PlotSize>,
 
 	/// The pixel ratio of the display device
 	pub pixel_ratio: f64,
@@ -149,15 +165,20 @@ pub enum PlotRenderFormat {
 /// Parameters for the Render method.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct RenderParams {
-	/// The requested size of the plot. If not provided, the plot will be
-	/// rendered at its intrinsic size.
-	pub size: Option<PlotSize>,
+	/// The requested size of the plot, with its unit. If not provided, the
+	/// plot will be rendered at its intrinsic size.
+	pub size: Option<RenderSize>,
 
 	/// The pixel ratio of the display device
 	pub pixel_ratio: f64,
 
 	/// The requested plot format
 	pub format: PlotRenderFormat,
+
+	/// Whether the render is a one-off that no plot view displays, such as
+	/// for Save Plot or Copy Plot. The runtime should not pre-render the plot
+	/// at a preview's settings. Defaults to false.
+	pub preview: Option<bool>,
 }
 
 /// Parameters for the Update method.
@@ -207,6 +228,7 @@ pub enum PlotBackendRequest {
  */
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(tag = "method", content = "result")]
+#[allow(clippy::large_enum_variant)]
 pub enum PlotBackendReply {
 	/// The intrinsic size of a plot, if known
 	GetIntrinsicSizeReply(Option<IntrinsicSize>),
@@ -232,6 +254,7 @@ pub enum PlotFrontendRequest {
  */
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(tag = "method", content = "result")]
+#[allow(clippy::large_enum_variant)]
 pub enum PlotFrontendReply {
 }
 

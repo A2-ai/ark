@@ -14,7 +14,7 @@ members = [
 ]
 
 [workspace.package]
-rust-version = "1.94"
+rust-version = "1.95"
 edition = "2021"
 license = "MIT"
 authors = ["Posit Software, PBC"]
@@ -25,10 +25,10 @@ too_many_arguments = "allow"
 
 [workspace.dependencies]
 actix-web = "4.13.0"
-aether_factory = { git = "https://github.com/posit-dev/air", package = "air_r_factory", rev = "2ef1b8551d2d6a493215e110616a1b3083e5858b" }
+aether_factory = { git = "https://github.com/posit-dev/air", package = "air_r_factory", rev = "1fb34aa2eecc7ac187c2b661a9044c99e9551aaa" }
 aether_lsp_utils = { path = "crates/aether_lsp_utils" }
-aether_parser = { git = "https://github.com/posit-dev/air", package = "air_r_parser", rev = "2ef1b8551d2d6a493215e110616a1b3083e5858b" }
-aether_syntax = { git = "https://github.com/posit-dev/air", package = "air_r_syntax", rev = "2ef1b8551d2d6a493215e110616a1b3083e5858b" }
+aether_parser = { git = "https://github.com/posit-dev/air", package = "air_r_parser", rev = "1fb34aa2eecc7ac187c2b661a9044c99e9551aaa" }
+aether_syntax = { git = "https://github.com/posit-dev/air", package = "air_r_syntax", rev = "1fb34aa2eecc7ac187c2b661a9044c99e9551aaa" }
 aether_path = { path = "crates/aether_path" }
 amalthea = { path = "crates/amalthea" }
 annotate-snippets = "0.12.16"
@@ -39,9 +39,11 @@ ark_test = { path = "crates/ark_test" }
 assert_matches = "1.5.0"
 async-trait = "0.1.89"
 base64 = "0.23.1"
-biome_line_index = { git = "https://github.com/biomejs/biome", rev = "927eea3d3169214d5fb12c355f99a0ab00e10a20" }
-biome_rowan = { git = "https://github.com/biomejs/biome", rev = "927eea3d3169214d5fb12c355f99a0ab00e10a20" }
-biome_text_size = { git = "https://github.com/biomejs/biome", rev = "927eea3d3169214d5fb12c355f99a0ab00e10a20" }
+biome_diagnostics = { git = "https://github.com/biomejs/biome", rev = "8c43bc0b620e0db4ec841ae20756acedcead9599" }
+biome_line_index = { git = "https://github.com/biomejs/biome", rev = "8c43bc0b620e0db4ec841ae20756acedcead9599" }
+biome_parser = { git = "https://github.com/biomejs/biome", rev = "8c43bc0b620e0db4ec841ae20756acedcead9599" }
+biome_rowan = { git = "https://github.com/biomejs/biome", rev = "8c43bc0b620e0db4ec841ae20756acedcead9599" }
+biome_text_size = { git = "https://github.com/biomejs/biome", rev = "8c43bc0b620e0db4ec841ae20756acedcead9599" }
 blake3 = "1.8.5"
 bus = "2.4.1"
 camino = "1.1"
@@ -79,7 +81,7 @@ log = "0.4.29"
 memchr = "2.7.4"
 mime_guess = "2.0.5"
 mutatis = { version = "0.5.4", features = ["check"] }
-nix = { version = "0.31", features = ["fs", "poll", "process", "signal"] }
+nix = { version = "0.32", features = ["fs", "poll", "process", "signal"] }
 notify = "8.2.0"
 oak_cache = { path = "crates/oak_cache" }
 oak_core = { path = "crates/oak_core" }
@@ -94,7 +96,7 @@ oak_source = { path = "crates/oak_source" }
 oak_srcref = { path = "crates/oak_srcref" }
 oak_tidy = { path = "crates/oak_tidy" }
 once_cell = "1.21.4"
-parking_lot = "0.12.5"
+parking_lot = "0.13.0"
 paste = "1.0.15"
 percent-encoding = "2.3.2"
 proc-macro2 = "1.0.106"
@@ -108,8 +110,7 @@ rust-embed = "8.11.0"
 rustc-hash = "2.1.2"
 salsa = { version = "0.28.0", features = ["compact_str"] }
 salsa-macros = "0.28.0"
-scraper = "0.27.0"
-semver = "1.0.28"
+scraper = "0.29.0"
 serde = { version = "1.0.228", features = ["derive"] }
 serde_json = { version = "1.0.149", features = ["preserve_order"] }
 serde_repr = "0.1.20"
@@ -132,8 +133,9 @@ tracing = "0.1.44"
 tracing-appender = "0.2.5"
 tracing-error = "0.2.1"
 tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
-tree-sitter = "0.24.7"
+tree-sitter = "0.26.13"
 tree-sitter-r = { git = "https://github.com/r-lib/tree-sitter-r", rev = "d459b97a9a11dd81643ab674938bede2874663b0" }
+unicode-width = "0.2.2"
 ureq = "3.3.0"
 url = "2.5.8"
 uuid = { version = "1.23.1", features = ["v4"] }
